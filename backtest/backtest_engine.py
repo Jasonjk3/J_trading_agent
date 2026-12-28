@@ -108,6 +108,7 @@ class MarketSnapshot:
     klines: Dict[str, List[KlineData]]  # symbol -> kline history
     execution_prices: Dict[str, Decimal] = None  # 当前执行 K 线 open
     current_bars: Dict[str, KlineData] = None  # 当前执行 K 线（不进入信号历史）
+    multi_tf_klines: Dict[str, Dict[str, List[KlineData]]] = None  # symbol -> {tf: bars}（无前视多周期聚合）
     
     def get_price(self, symbol: str) -> Optional[Decimal]:
         return self.prices.get(symbol)
@@ -132,8 +133,8 @@ class BacktestConfig:
     initial_capital: Decimal
     symbols: List[str]
     interval: str  # '1m', '5m', '15m', '1h', '4h', '1d'
-    maker_fee: Decimal = Decimal('0.1')  # %
-    taker_fee: Decimal = Decimal('0.1')  # %
+    maker_fee: Decimal = Decimal('0.02')  # % (OKX 永续常规 Maker)
+    taker_fee: Decimal = Decimal('0.05')  # % (OKX 永续常规 Taker)
     slippage: Decimal = Decimal('0.05')  # %
     market_impact_bps: Decimal = Decimal('2')
     impact_volatility_weight: Decimal = Decimal('0.10')
@@ -160,9 +161,12 @@ class BacktestResult:
         self.benchmark_curve: List[Dict] = []
         self.decision_log: List[Dict] = []
         self.order_events: List[Dict] = []
+        self.playbook_history: List[Dict] = []
+        self.post_mortems: List[Dict] = []
+        self.lessons_learned: List[Dict] = []
     
     def to_dict(self) -> Dict:
-        return {
+        data = {
             'statistics': self.statistics,
             'trades': [self._trade_to_dict(t) for t in self.trades],
             'equityCurve': self.equity_curve,
@@ -171,6 +175,11 @@ class BacktestResult:
             'decisionLog': [self._decision_to_dict(d) for d in self.decision_log],
             'orderEvents': list(self.order_events),
         }
+        if self.playbook_history or self.post_mortems or self.lessons_learned:
+            data['playbookHistory'] = list(self.playbook_history)
+            data['postMortems'] = list(self.post_mortems)
+            data['lessonsLearned'] = list(self.lessons_learned)
+        return data
     
     def _decision_to_dict(self, d: Dict) -> Dict:
         row = {
@@ -230,7 +239,8 @@ class BacktestEngine:
         self,
         config: BacktestConfig,
         decision_callback: Optional[Callable] = None,
-        progress_callback: Optional[Callable] = None
+        progress_callback: Optional[Callable] = None,
+        playbook_coordinator: Optional[Any] = None,
     ):
         """
         初始化回测引擎
@@ -240,11 +250,19 @@ class BacktestEngine:
             decision_callback: 决策回调函数，接收 (market_snapshot, account, risk_manager) 返回决策
             progress_callback: 进度回调 async (progress, current_time, message, detail)；
                 detail 含 currentStep、totalSteps、intervalSeconds
+            playbook_coordinator: 可选的计划驱动 CIO 协调器（启用后与实盘共用同一套状态机）
         """
         self.config = config
         self.decision_callback = decision_callback
         self.progress_callback = progress_callback
+        self.playbook_coordinator = playbook_coordinator
         self.decision_log: List[Dict] = []  # 每次决策记录（含 hold），用于前端决策表格
+        self._playbook_llm_calls: int = 0
+        self._playbook_bars_evaluated: int = 0
+        self._playbook_events: List[Dict[str, Any]] = []
+        self._latest_playbook: Optional[Any] = None
+        self._live_post_mortems: List[Dict[str, Any]] = []
+        self._playbook_revisions: int = 0
         
         # 初始化虚拟账户
         strategy = config.strategy_config or {}
@@ -336,20 +354,28 @@ class BacktestEngine:
         self,
         created_at: datetime,
         requested: Any,
+        *,
+        execution_role: Optional[str] = None,
     ) -> datetime:
-        max_expiry = created_at + timedelta(
-            seconds=self._get_interval_seconds() * self._pending_order_max_bars()
-        )
+        # 4H+ 波段狙击预挂单（playbook_resting_limit）允许遵守计划自身有效期（最长 14 天），避免被 6 根 1H K 线硬截断引发每 6h 掉单重挂
+        if str(execution_role or '').strip().lower() == 'playbook_resting_limit':
+            max_expiry = created_at + timedelta(days=14)
+            default_expiry = created_at + timedelta(hours=48)
+        else:
+            max_expiry = created_at + timedelta(
+                seconds=self._get_interval_seconds() * self._pending_order_max_bars()
+            )
+            default_expiry = max_expiry
         if isinstance(requested, str):
             requested = datetime.fromisoformat(requested.replace('Z', '+00:00'))
         if not isinstance(requested, datetime):
-            return max_expiry
+            return default_expiry
         if requested.tzinfo is None and max_expiry.tzinfo is not None:
             requested = requested.replace(tzinfo=max_expiry.tzinfo)
         elif requested.tzinfo is not None and max_expiry.tzinfo is None:
             requested = requested.replace(tzinfo=None)
         if requested <= created_at:
-            return max_expiry
+            return default_expiry
         return min(requested, max_expiry)
 
     def active_orders_snapshot(
@@ -545,9 +571,9 @@ class BacktestEngine:
         """快照中保留的历史 K 线根数（覆盖 7 天 lookback + 多周期 prompt 聚合）。"""
         return bars_for_lookback_days(self.config.interval, KLINE_CONTEXT_LOOKBACK_DAYS)
     
-    async def run(self) -> BacktestResult:
+    async def run(self, resume_checkpoint: Optional[Dict[str, Any]] = None) -> BacktestResult:
         """
-        执行回测
+        执行回测（支持从中断断点续跑）
         
         Returns:
             BacktestResult: 回测结果
@@ -567,9 +593,17 @@ class BacktestEngine:
                 raise ValueError("回测时间范围太短")
             self._perf_log_every_steps = max(50, min(500, max(1, total_steps // 20)))
             
-            # 获取每个时间点的数据
+            # 获取每个时间点的数据（若传入断点，从断点下一步继续执行）
             current_step = 0
             current_time = self.config.start_time
+            if resume_checkpoint:
+                current_time, current_step = await self.restore_checkpoint(resume_checkpoint)
+                logger.info(
+                    f"回测从断点恢复: next_time={current_time.isoformat()}, "
+                    f"completed_steps={current_step}/{total_steps}, "
+                    f"balance={self.account.balance}, positions={len(self.account.positions)}, "
+                    f"pending_orders={len(self.pending_orders)}"
+                )
             
             while current_time <= self.config.end_time and not self.is_cancelled:
                 step_started_at = time.perf_counter()
@@ -596,8 +630,12 @@ class BacktestEngine:
                     # 先处理上一时点已存在的委托；新限价单最早从下一根 bar 成交。
                     await self._process_pending_orders(snapshot)
                     
-                    # 执行策略决策
-                    if self.decision_callback:
+                    # 执行策略决策（优先计划驱动 CIO 协调器，否则走原有回调）
+                    if self.playbook_coordinator is not None:
+                        decision_started_at = time.perf_counter()
+                        await self._run_playbook_step(snapshot)
+                        decision_ms = (time.perf_counter() - decision_started_at) * 1000
+                    elif self.decision_callback:
                         decision_started_at = time.perf_counter()
                         await self._run_decision_with_timeout(snapshot)
                         decision_ms = (time.perf_counter() - decision_started_at) * 1000
@@ -620,6 +658,7 @@ class BacktestEngine:
                 
                 # 更新进度
                 current_step += 1
+                next_time = current_time + timedelta(seconds=interval_seconds)
                 progress = int(current_step / total_steps * 100)
                 if self.progress_callback:
                     progress_started_at = time.perf_counter()
@@ -627,6 +666,7 @@ class BacktestEngine:
                         "currentStep": current_step,
                         "totalSteps": total_steps,
                         "intervalSeconds": interval_seconds,
+                        "nextTime": next_time.isoformat(),
                     }
                     try:
                         await asyncio.wait_for(
@@ -675,6 +715,8 @@ class BacktestEngine:
             
             # 构建回测结果
             result = self._build_result()
+            if self.playbook_coordinator is not None:
+                await self._attach_playbook_artifacts(result)
             
         except Exception as e:
             logger.error(f"回测执行失败: {e}")
@@ -687,6 +729,296 @@ class BacktestEngine:
     def cancel(self):
         """取消回测"""
         self.is_cancelled = True
+
+    def export_checkpoint(self, next_time: datetime, current_step: int) -> Dict[str, Any]:
+        """导出可 JSON 序列化的回测运行断点，供后端重启后精确续跑。"""
+        acct = self.account
+        positions_data = []
+        for pos in acct.positions.values():
+            positions_data.append({
+                "symbol": pos.symbol,
+                "side": pos.side,
+                "quantity": str(pos.quantity),
+                "entry_price": str(pos.entry_price),
+                "entry_time": pos.entry_time.isoformat() if pos.entry_time else None,
+                "margin_used": str(pos.margin_used),
+                "leverage": str(pos.leverage),
+                "unrealized_pnl": str(pos.unrealized_pnl),
+                "highest_price": str(pos.highest_price),
+                "lowest_price": str(pos.lowest_price),
+                "trade_plan": pos.trade_plan,
+                "lifecycle_id": pos.lifecycle_id,
+                "entry_intent_id": pos.entry_intent_id,
+                "open_fee_remaining": str(pos.open_fee_remaining),
+                "open_slippage_remaining": str(pos.open_slippage_remaining),
+                "funding_accrued": str(pos.funding_accrued),
+                "realized_pnl_accumulated": str(pos.realized_pnl_accumulated),
+                "round_trip_cost_accumulated": str(pos.round_trip_cost_accumulated),
+            })
+
+        trades_data = []
+        for t in acct.trades:
+            trades_data.append({
+                "id": t.id,
+                "order_id": t.order_id,
+                "symbol": t.symbol,
+                "side": t.side,
+                "trade_type": t.trade_type,
+                "price": str(t.price),
+                "quantity": str(t.quantity),
+                "amount": str(t.amount),
+                "fee": str(t.fee),
+                "pnl": str(t.pnl),
+                "pnl_percent": str(t.pnl_percent),
+                "balance": str(t.balance),
+                "timestamp": t.timestamp.isoformat() if t.timestamp else None,
+                "reasoning": t.reasoning,
+                "signals": t.signals,
+                "chain_of_thought": t.chain_of_thought,
+                "action": t.action,
+                "leverage": str(t.leverage),
+                "liquidity": t.liquidity,
+                "slippage_cost": str(t.slippage_cost),
+                "round_trip_cost": str(t.round_trip_cost),
+                "round_trip_complete": bool(t.round_trip_complete),
+                "round_trip_pnl": str(t.round_trip_pnl),
+            })
+
+        equity_history_data = [
+            {
+                "timestamp": r["timestamp"].isoformat() if r.get("timestamp") else None,
+                "equity": str(r["equity"]),
+                "drawdown": str(r.get("drawdown", Decimal("0"))),
+                "benchmark": str(r["benchmark"]) if r.get("benchmark") is not None else None,
+                "unrealized_pnl": str(r.get("unrealized_pnl", Decimal("0"))),
+                "unrealized_pnl_rate": str(r.get("unrealized_pnl_rate", Decimal("0"))),
+            }
+            for r in acct.equity_history
+        ]
+
+        pending_orders_data = [
+            {
+                "order_id": o.order_id,
+                "proposal_id": o.proposal_id,
+                "decision": o.decision,
+                "remaining_quantity": str(o.remaining_quantity),
+                "created_at": o.created_at.isoformat() if o.created_at else None,
+                "expires_at": o.expires_at.isoformat() if o.expires_at else None,
+                "status": o.status,
+            }
+            for o in self.pending_orders.values()
+        ]
+
+        playbook_state: Optional[Dict[str, Any]] = None
+        if self.playbook_coordinator is not None:
+            coord = self.playbook_coordinator
+            store = getattr(coord, "store", None)
+            pb_history_raw: List[Dict[str, Any]] = []
+            pm_raw: List[Dict[str, Any]] = []
+            lessons_raw: List[Dict[str, Any]] = []
+            directives_raw: List[Dict[str, Any]] = []
+            if store is not None and hasattr(store, "_playbooks"):
+                for item in (store._playbooks.get(coord.session_id) or []):
+                    pb_history_raw.append(item.model_dump(mode="json"))
+                for item in (store._post_mortems.get(coord.agent_id) or []):
+                    pm_raw.append(item.model_dump(mode="json"))
+                for item in (store._lessons.get(coord.agent_id) or {}).values():
+                    lessons_raw.append(item.model_dump(mode="json"))
+                for item in (store._directives.get(coord.agent_id) or {}).values():
+                    directives_raw.append(item.model_dump(mode="json"))
+            playbook_state = {
+                "bars_evaluated": int(self._playbook_bars_evaluated or 0),
+                "llm_calls": int(self._playbook_llm_calls or 0),
+                "revisions": int(self._playbook_revisions or 0),
+                "events": list(self._playbook_events[-80:]),
+                "live_post_mortems": list(self._live_post_mortems[-50:]),
+                "playbook_history": pb_history_raw,
+                "post_mortems": pm_raw,
+                "lessons": lessons_raw,
+                "directives": directives_raw,
+                "pending_exit_metrics": dict(getattr(coord, "_pending_exit_metrics", {}) or {}),
+            }
+
+        return {
+            "version": 1,
+            "next_time": next_time.isoformat(),
+            "current_step": int(current_step),
+            "account": {
+                "balance": str(acct.balance),
+                "total_trades": int(acct.total_trades),
+                "win_trades": int(acct.win_trades),
+                "lose_trades": int(acct.lose_trades),
+                "total_pnl": str(acct.total_pnl),
+                "total_fees": str(acct.total_fees),
+                "total_slippage_cost": str(acct.total_slippage_cost),
+                "total_funding": str(acct.total_funding),
+                "max_drawdown": str(acct.max_drawdown),
+                "peak_equity": str(acct.peak_equity),
+                "positions": positions_data,
+                "trades": trades_data,
+                "equity_history": equity_history_data,
+            },
+            "pending_orders": pending_orders_data,
+            "benchmark_start_prices": {k: str(v) for k, v in self.benchmark_start_prices.items()},
+            "last_mark_prices": {k: str(v) for k, v in self._last_mark_prices.items()},
+            "settled_funding_slots": [
+                [str(sym), slot.isoformat() if isinstance(slot, datetime) else str(slot)]
+                for sym, slot in self._settled_funding_slots
+            ],
+            "playbook_state": playbook_state,
+        }
+
+    async def restore_checkpoint(self, checkpoint: Dict[str, Any]) -> tuple[datetime, int]:
+        """从已保存的断点精确恢复账户、在途挂单与 CIO Playbook 状态，返回 (next_time, current_step)。"""
+        from backtest.virtual_account import Position, Trade
+
+        next_time = datetime.fromisoformat(str(checkpoint["next_time"]))
+        current_step = int(checkpoint.get("current_step") or 0)
+
+        acct_data = checkpoint.get("account") or {}
+        acct = self.account
+        acct.balance = Decimal(str(acct_data.get("balance", acct.initial_capital)))
+        acct.total_trades = int(acct_data.get("total_trades", 0))
+        acct.win_trades = int(acct_data.get("win_trades", 0))
+        acct.lose_trades = int(acct_data.get("lose_trades", 0))
+        acct.total_pnl = Decimal(str(acct_data.get("total_pnl", "0")))
+        acct.total_fees = Decimal(str(acct_data.get("total_fees", "0")))
+        acct.total_slippage_cost = Decimal(str(acct_data.get("total_slippage_cost", "0")))
+        acct.total_funding = Decimal(str(acct_data.get("total_funding", "0")))
+        acct.max_drawdown = Decimal(str(acct_data.get("max_drawdown", "0")))
+        acct.peak_equity = Decimal(str(acct_data.get("peak_equity", acct.initial_capital)))
+
+        acct.positions = {}
+        for p in acct_data.get("positions") or []:
+            pos = Position(
+                symbol=str(p["symbol"]),
+                side=str(p["side"]),
+                quantity=Decimal(str(p["quantity"])),
+                entry_price=Decimal(str(p["entry_price"])),
+                entry_time=datetime.fromisoformat(p["entry_time"]) if p.get("entry_time") else self.config.start_time,
+                margin_used=Decimal(str(p.get("margin_used", "0"))),
+                leverage=Decimal(str(p.get("leverage", "1"))),
+                unrealized_pnl=Decimal(str(p.get("unrealized_pnl", "0"))),
+                highest_price=Decimal(str(p.get("highest_price", "0"))),
+                lowest_price=Decimal(str(p.get("lowest_price", "0"))),
+                trade_plan=p.get("trade_plan"),
+                lifecycle_id=p.get("lifecycle_id"),
+                entry_intent_id=p.get("entry_intent_id"),
+                open_fee_remaining=Decimal(str(p.get("open_fee_remaining", "0"))),
+                open_slippage_remaining=Decimal(str(p.get("open_slippage_remaining", "0"))),
+                funding_accrued=Decimal(str(p.get("funding_accrued", "0"))),
+                realized_pnl_accumulated=Decimal(str(p.get("realized_pnl_accumulated", "0"))),
+                round_trip_cost_accumulated=Decimal(str(p.get("round_trip_cost_accumulated", "0"))),
+            )
+            acct.positions[pos.symbol] = pos
+
+        acct.trades = []
+        for t in acct_data.get("trades") or []:
+            acct.trades.append(
+                Trade(
+                    id=str(t["id"]),
+                    order_id=str(t.get("order_id") or ""),
+                    symbol=str(t["symbol"]),
+                    side=str(t["side"]),
+                    trade_type=str(t["trade_type"]),
+                    price=Decimal(str(t["price"])),
+                    quantity=Decimal(str(t["quantity"])),
+                    amount=Decimal(str(t["amount"])),
+                    fee=Decimal(str(t.get("fee", "0"))),
+                    pnl=Decimal(str(t.get("pnl", "0"))),
+                    pnl_percent=Decimal(str(t.get("pnl_percent", "0"))),
+                    balance=Decimal(str(t.get("balance", "0"))),
+                    timestamp=datetime.fromisoformat(t["timestamp"]) if t.get("timestamp") else None,
+                    reasoning=t.get("reasoning"),
+                    signals=t.get("signals"),
+                    chain_of_thought=t.get("chain_of_thought"),
+                    action=t.get("action"),
+                    leverage=Decimal(str(t.get("leverage", "1"))),
+                    liquidity=str(t.get("liquidity") or "taker"),
+                    slippage_cost=Decimal(str(t.get("slippage_cost", "0"))),
+                    round_trip_cost=Decimal(str(t.get("round_trip_cost", "0"))),
+                    round_trip_complete=bool(t.get("round_trip_complete", False)),
+                    round_trip_pnl=Decimal(str(t.get("round_trip_pnl", "0"))),
+                )
+            )
+
+        acct.equity_history = []
+        for r in acct_data.get("equity_history") or []:
+            acct.equity_history.append({
+                "timestamp": datetime.fromisoformat(r["timestamp"]) if r.get("timestamp") else self.config.start_time,
+                "equity": Decimal(str(r["equity"])),
+                "drawdown": Decimal(str(r.get("drawdown", "0"))),
+                "benchmark": Decimal(str(r["benchmark"])) if r.get("benchmark") is not None else None,
+                "unrealized_pnl": Decimal(str(r.get("unrealized_pnl", "0"))),
+                "unrealized_pnl_rate": Decimal(str(r.get("unrealized_pnl_rate", "0"))),
+            })
+
+        self.pending_orders = {}
+        for o in checkpoint.get("pending_orders") or []:
+            order = PendingBacktestOrder(
+                order_id=str(o["order_id"]),
+                proposal_id=o.get("proposal_id"),
+                decision=dict(o.get("decision") or {}),
+                remaining_quantity=Decimal(str(o["remaining_quantity"])),
+                created_at=datetime.fromisoformat(o["created_at"]) if o.get("created_at") else self.config.start_time,
+                expires_at=datetime.fromisoformat(o["expires_at"]) if o.get("expires_at") else None,
+                status=str(o.get("status") or "submitted"),
+            )
+            self.pending_orders[order.order_id] = order
+
+        self.benchmark_start_prices = {
+            str(k): Decimal(str(v))
+            for k, v in (checkpoint.get("benchmark_start_prices") or {}).items()
+        }
+        self._last_mark_prices = {
+            str(k): Decimal(str(v))
+            for k, v in (checkpoint.get("last_mark_prices") or {}).items()
+        }
+        self._settled_funding_slots = set()
+        for pair in checkpoint.get("settled_funding_slots") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                try:
+                    self._settled_funding_slots.add((str(pair[0]), datetime.fromisoformat(str(pair[1]))))
+                except ValueError:
+                    self._settled_funding_slots.add((str(pair[0]), str(pair[1])))
+
+        # 恢复 K 线游标重置，由 _build_snapshot 按 next_time 正确定位
+        self._kline_cursor_indices = {symbol: -1 for symbol in self.config.symbols}
+
+        pb_state = checkpoint.get("playbook_state")
+        if self.playbook_coordinator is not None and isinstance(pb_state, dict):
+            from trader.playbook.schemas import (
+                CommitteeDirective,
+                TradePostMortem,
+                TraderLesson,
+                TradingPlaybook,
+            )
+
+            coord = self.playbook_coordinator
+            store = coord.store
+            self._playbook_bars_evaluated = int(pb_state.get("bars_evaluated") or 0)
+            self._playbook_llm_calls = int(pb_state.get("llm_calls") or 0)
+            self._playbook_revisions = int(pb_state.get("revisions") or 0)
+            self._playbook_events = list(pb_state.get("events") or [])
+            self._live_post_mortems = list(pb_state.get("live_post_mortems") or [])
+            if isinstance(pb_state.get("pending_exit_metrics"), dict):
+                coord._pending_exit_metrics = dict(pb_state["pending_exit_metrics"])
+
+            restored_latest = None
+            for raw_pb in pb_state.get("playbook_history") or []:
+                pb_obj = TradingPlaybook.model_validate(raw_pb)
+                await store.save_playbook(pb_obj)
+                restored_latest = pb_obj
+            self._latest_playbook = restored_latest
+
+            for raw_pm in pb_state.get("post_mortems") or []:
+                await store.save_post_mortem(TradePostMortem.model_validate(raw_pm))
+            for raw_ls in pb_state.get("lessons") or []:
+                await store.upsert_lesson(TraderLesson.model_validate(raw_ls))
+            for raw_dir in pb_state.get("directives") or []:
+                await store.save_directive(CommitteeDirective.model_validate(raw_dir))
+
+        return next_time, current_step
 
     def _record_perf_sample(self, **durations_ms: float):
         """累计各阶段耗时，用于定位回测热点。"""
@@ -807,6 +1139,20 @@ class BacktestEngine:
                                     )
                                     final_action = 'close_short'
                                 if trade:
+                                    if self.playbook_coordinator is not None and isinstance(
+                                        getattr(position, 'trade_plan', None), dict
+                                    ):
+                                        plan_id = position.trade_plan.get('plan_id')
+                                        if plan_id:
+                                            self.playbook_coordinator.record_exit_metrics(
+                                                plan_id=str(plan_id),
+                                                exit_price=float(trade.price),
+                                                realized_pnl=float(
+                                                    trade.round_trip_pnl
+                                                    if getattr(trade, 'round_trip_complete', False)
+                                                    else trade.pnl
+                                                ),
+                                            )
                                     if self.account.get_position(symbol) is None:
                                         self._cancel_child_orders_for_position(
                                             parent_position_id,
@@ -866,6 +1212,293 @@ class BacktestEngine:
         decision['execution_result'] = execution_result
         self.decision_log[-1]['execution_result'] = execution_result
     
+    @staticmethod
+    def _resample_klines_to_tf(bars: List[KlineData], target_seconds: int) -> List[KlineData]:
+        """将低周期已收盘 K 线无前视聚合为高周期（如 1h -> 4h / 1d），严格不引入未来数据。"""
+        if not bars or target_seconds <= 0:
+            return []
+        buckets: List[KlineData] = []
+        cur_bucket_key: Optional[int] = None
+        cur_ts: Optional[datetime] = None
+        cur_o = cur_h = cur_l = cur_c = cur_v = Decimal("0")
+        cur_qv: Optional[Decimal] = None
+
+        for b in bars:
+            ts = b.timestamp
+            epoch = int(ts.timestamp())
+            bkey = epoch // target_seconds
+            if cur_bucket_key is None or bkey != cur_bucket_key:
+                if cur_bucket_key is not None and cur_ts is not None:
+                    buckets.append(
+                        KlineData(
+                            timestamp=cur_ts,
+                            open=cur_o,
+                            high=cur_h,
+                            low=cur_l,
+                            close=cur_c,
+                            volume=cur_v,
+                            quote_volume=cur_qv,
+                        )
+                    )
+                cur_bucket_key = bkey
+                cur_ts = ts
+                cur_o = b.open
+                cur_h = b.high
+                cur_l = b.low
+                cur_c = b.close
+                cur_v = b.volume
+                cur_qv = b.quote_volume
+            else:
+                if b.high > cur_h:
+                    cur_h = b.high
+                if b.low < cur_l:
+                    cur_l = b.low
+                cur_c = b.close
+                cur_v = cur_v + b.volume
+                if b.quote_volume is not None:
+                    cur_qv = (cur_qv or Decimal("0")) + b.quote_volume
+
+        if cur_bucket_key is not None and cur_ts is not None:
+            buckets.append(
+                KlineData(
+                    timestamp=cur_ts,
+                    open=cur_o,
+                    high=cur_h,
+                    low=cur_l,
+                    close=cur_c,
+                    volume=cur_v,
+                    quote_volume=cur_qv,
+                )
+            )
+        return buckets
+
+    def _build_playbook_multi_tf_klines(
+        self,
+        snapshot: MarketSnapshot,
+    ) -> Dict[str, Dict[str, List[KlineData]]]:
+        """基于截止上一根已收盘 K 线的全量历史无前视构建多周期字典（base_tf + 1h/4h/1d）。"""
+        base_tf = str(self.config.interval or "1h").strip().lower()
+        base_sec = self._get_interval_seconds()
+        out: Dict[str, Dict[str, List[KlineData]]] = {}
+
+        for sym, snap_bars in (snapshot.klines or {}).items():
+            full_list = self.kline_data.get(sym) or []
+            cursor = self._kline_cursor_indices.get(sym, -1)
+            if full_list and cursor >= 1:
+                signal_cursor = min(cursor - 1, len(full_list) - 1)
+                # 最多回溯 2000 根基础 K 线（1h≈83天，15m≈20天），全部严格位于 signal_cursor 及之前
+                start_i = max(0, signal_cursor - 1999)
+                hist_bars = full_list[start_i:signal_cursor + 1]
+            else:
+                hist_bars = list(snap_bars or [])
+
+            if not hist_bars:
+                continue
+
+            tf_map: Dict[str, List[KlineData]] = {
+                base_tf: hist_bars[-240:],
+            }
+            for target_tf, target_sec, max_keep in (
+                ("1h", 3600, 180),
+                ("4h", 14400, 120),
+                ("1d", 86400, 90),
+            ):
+                if target_sec > base_sec and (target_sec % base_sec == 0):
+                    agg = self._resample_klines_to_tf(hist_bars, target_sec)
+                    if agg:
+                        tf_map[target_tf] = agg[-max_keep:]
+            out[sym] = tf_map
+        return out
+
+    async def _run_playbook_step(self, snapshot: MarketSnapshot) -> None:
+        """运行计划驱动 CIO 单步（严格仅向 CIO 暴露已收盘历史 K 线及无前视多周期聚合，零前视泄漏）。"""
+        coordinator = self.playbook_coordinator
+        if coordinator is None:
+            return
+        self._playbook_bars_evaluated += 1
+        # 严格构造无前视信号快照：不含 current_bars，确保 CIO 仅看上一根已收盘 K 线，并注入 1h/4h/1d 多周期结构
+        prev_closed_bars = {
+            sym: bars[-1]
+            for sym, bars in (snapshot.klines or {}).items()
+            if bars
+        }
+        signal_snapshot = MarketSnapshot(
+            timestamp=snapshot.timestamp,
+            prices=dict(snapshot.prices or {}),
+            klines=dict(snapshot.klines or {}),
+            execution_prices=None,
+            current_bars=prev_closed_bars,
+            multi_tf_klines=self._build_playbook_multi_tf_klines(snapshot),
+        )
+        step_out = await coordinator.step(
+            snapshot=signal_snapshot,
+            account=self.account,
+            now=snapshot.timestamp,
+            pending_orders=self.active_orders_snapshot(
+                as_of=snapshot.timestamp,
+                prices=snapshot.prices,
+            ),
+        )
+        self._playbook_llm_calls += int(step_out.llm_calls_made or 0)
+        if step_out.playbook is not None:
+            prev_ver = getattr(self._latest_playbook, "version", None)
+            self._latest_playbook = step_out.playbook
+            if prev_ver is None or step_out.playbook.version != prev_ver:
+                self._playbook_revisions = max(self._playbook_revisions + 1, int(step_out.playbook.version or 1))
+        if step_out.post_mortems:
+            for pm in step_out.post_mortems:
+                self._live_post_mortems.append(pm.model_dump(mode="json"))
+            self._live_post_mortems = self._live_post_mortems[-20:]
+        if step_out.events:
+            for ev in step_out.events:
+                self._playbook_events.append({
+                    "timestamp": snapshot.timestamp.isoformat(),
+                    **ev,
+                })
+
+        # 记录有意义的 CIO 计划表修订/复盘日志，静默 0-token 守望 Bar 不刷屏
+        if (step_out.replanned or step_out.post_mortems) and not step_out.decisions:
+            self._record_decision(
+                {
+                    "action": "hold",
+                    "symbol": self.config.symbols[0] if self.config.symbols else None,
+                    "reason": step_out.summary,
+                    "decision_mode": "trader",
+                    "outcome_type": "NO_TRADE",
+                    "signals": ["playbook_cio"],
+                },
+                snapshot,
+            )
+
+        for dec in step_out.decisions:
+            if dec.get("shadow_only"):
+                self._record_decision(
+                    {
+                        **dec,
+                        "action": "hold",
+                        "decision_mode": "trader",
+                        "outcome_type": "SHADOW_PROPOSAL",
+                    },
+                    snapshot,
+                )
+                continue
+            item = dict(dec)
+            item.setdefault("decision_mode", "trader")
+            item.setdefault("outcome_type", "COMMITTED")
+            act = str(item.get("action") or "").lower()
+            if act == "cancel_order":
+                ord_id = str(item.get("order_id") or item.get("orderId") or "").strip()
+                cancelled = self.cancel_pending_order(ord_id, snapshot.timestamp) if ord_id else False
+                item["execution_result"] = {
+                    "status": "cancelled" if cancelled else "noop",
+                    "orderId": ord_id or None,
+                    "requestedAction": "cancel_order",
+                    "finalAction": "cancel_order",
+                    "message": (
+                        f"已撤销活动挂单 {ord_id}"
+                        if cancelled
+                        else f"挂单 {ord_id or '-'} 已不存在或已成交，无需撤单"
+                    ),
+                }
+                self._record_decision(item, snapshot)
+                if self.decision_log:
+                    self.decision_log[-1]["execution_result"] = item["execution_result"]
+                continue
+            self._record_decision(item, snapshot)
+            trades_before = len(self.account.trades)
+            await self._submit_or_execute_order(item, snapshot)
+            plan_id = str(item.get("plan_id") or "")
+            new_trade = self.account.trades[-1] if len(self.account.trades) > trades_before else None
+            exec_res = item.get("execution_result") if isinstance(item.get("execution_result"), dict) else {}
+            if act in {"open_long", "open_short"} and plan_id:
+                if new_trade is not None:
+                    updated_pb = await coordinator.mark_plan_filled(
+                        plan_id=plan_id,
+                        entry_price=float(new_trade.price),
+                        entry_quantity=float(new_trade.quantity),
+                        as_of=snapshot.timestamp,
+                    )
+                    if updated_pb is not None:
+                        self._latest_playbook = updated_pb
+                elif exec_res.get("status") in {"submitted", "kept"} and exec_res.get("orderId"):
+                    updated_pb = await coordinator.mark_plan_pullback_limit_submitted(
+                        plan_id=plan_id,
+                        order_id=str(exec_res["orderId"]),
+                        limit_price=float(item.get("limit_price") or 0.0),
+                        quantity=float(item.get("quantity") or 0.0),
+                        as_of=snapshot.timestamp,
+                    )
+                    if updated_pb is not None:
+                        self._latest_playbook = updated_pb
+                else:
+                    updated_pb = await coordinator.mark_plan_entry_failed(
+                        plan_id=plan_id,
+                        reason=str(exec_res.get("message") or "回测未成交"),
+                    )
+                    if updated_pb is not None:
+                        self._latest_playbook = updated_pb
+            elif act in {"add_long", "add_short"} and plan_id:
+                step_id = str(item.get("scale_in_step_id") or "")
+                if new_trade is not None:
+                    merged_pos = self.account.get_position(str(item.get("symbol") or ""))
+                    await coordinator.mark_scale_in_filled(
+                        plan_id=plan_id,
+                        step_id=step_id,
+                        fill_price=float(new_trade.price),
+                        fill_quantity=float(new_trade.quantity),
+                        new_avg_entry_price=float(merged_pos.entry_price) if merged_pos is not None else None,
+                        new_total_quantity=float(merged_pos.quantity) if merged_pos is not None else None,
+                        applied_stop_loss=float(item.get("stop_loss_price") or 0.0) or None,
+                        as_of=snapshot.timestamp,
+                    )
+                else:
+                    await coordinator.mark_scale_in_failed(
+                        plan_id=plan_id,
+                        step_id=step_id,
+                        reason=str((item.get("execution_result") or {}).get("message") or "回测浮盈滚仓未成交"),
+                    )
+            elif act in {"close_long", "close_short"} and plan_id and new_trade is not None:
+                coordinator.record_exit_metrics(
+                    plan_id=plan_id,
+                    exit_price=float(new_trade.price),
+                    realized_pnl=float(
+                        new_trade.round_trip_pnl
+                        if getattr(new_trade, "round_trip_complete", False)
+                        else new_trade.pnl
+                    ),
+                )
+
+    async def _attach_playbook_artifacts(self, result: BacktestResult) -> None:
+        coordinator = self.playbook_coordinator
+        if coordinator is None:
+            return
+        playbooks = await coordinator.store.list_playbooks(coordinator.session_id, limit=50)
+        post_mortems = await coordinator.store.list_post_mortems(coordinator.agent_id, limit=50)
+        lessons = await coordinator.store.list_lessons(coordinator.agent_id, only_enabled=False)
+        result.playbook_history = [pb.model_dump(mode="json") for pb in reversed(playbooks)]
+        result.post_mortems = [pm.model_dump(mode="json") for pm in reversed(post_mortems)]
+        result.lessons_learned = [ls.model_dump(mode="json") for ls in lessons]
+        latest = playbooks[0] if playbooks else None
+        cio_ref = getattr(coordinator, "cio_agent", None)
+        result.statistics["playbookSummary"] = {
+            "enabled": True,
+            "barsEvaluated": self._playbook_bars_evaluated,
+            "llmCallsMade": self._playbook_llm_calls,
+            "plannerCallsMade": int(getattr(cio_ref, "planner_calls_made", 0) or 0),
+            "executorCallsMade": int(getattr(cio_ref, "executor_calls_made", 0) or 0),
+            "plannerModelName": getattr(cio_ref, "planner_model_name", None),
+            "executorModelName": getattr(cio_ref, "executor_model_name", None),
+            "playbookRevisions": len(playbooks),
+            "postMortemsCount": len(post_mortems),
+            "lessonsCount": len(lessons),
+            "finalVersion": latest.version if latest else 0,
+            "finalCapitalPosture": latest.capital_plan.capital_posture if latest else None,
+            "finalGoalProgressPct": latest.capital_plan.goal_progress_pct if latest else None,
+        }
+        result.statistics["playbookHistory"] = result.playbook_history
+        result.statistics["postMortems"] = result.post_mortems
+        result.statistics["lessonsLearned"] = result.lessons_learned
+
     async def _run_decision(self, snapshot: MarketSnapshot):
         """执行策略决策"""
         try:
@@ -923,7 +1556,8 @@ class BacktestEngine:
         if binding_error:
             self._mark_execution_rejected(decision, binding_error)
             return
-        if str(decision.get('order_type') or 'market').lower() != 'limit':
+        ord_type = str(decision.get('order_type') or 'market').lower()
+        if ord_type not in {'limit', 'post_only'}:
             await self._execute_decision(decision, snapshot)
             return
         limit_price = Decimal(str(decision.get('limit_price') or 0))
@@ -957,8 +1591,15 @@ class BacktestEngine:
             existing.status = 'replaced'
             self._append_order_event(existing, 'replaced', snapshot.timestamp)
         expires_at = self._normalize_pending_order_expiry(
-            snapshot.timestamp, decision.get('expires_at')
+            snapshot.timestamp,
+            decision.get('expires_at'),
+            execution_role=decision.get('execution_role'),
         )
+        # 确认后短效 Maker 回抽限价单在粗周期（如 1h 回测但默认有效期 45m）至少保留 1 根完整 K 线供下一根 bar 撮合
+        if str(decision.get('execution_role') or '').lower() == 'playbook_post_confirm_limit':
+            min_one_bar_expiry = snapshot.timestamp + timedelta(seconds=self._get_interval_seconds() + 1)
+            if expires_at < min_one_bar_expiry:
+                expires_at = min_one_bar_expiry
         decision['expires_at'] = expires_at.isoformat()
         order = PendingBacktestOrder(
             order_id=str(uuid4()),
@@ -1054,13 +1695,30 @@ class BacktestEngine:
                 self._append_order_event(order, 'rejected', snapshot.timestamp)
                 self.pending_orders.pop(order_id, None)
                 continue
-            actual = Decimal(str(self.account.trades[-1].quantity))
+            actual_trade = self.account.trades[-1]
+            actual = Decimal(str(actual_trade.quantity))
             order.remaining_quantity = max(Decimal('0'), order.remaining_quantity - actual)
             status = 'filled' if order.remaining_quantity <= 0 else 'partially_filled'
             order.status = status
             self._append_order_event(order, status, snapshot.timestamp, quantity=actual, price=price)
             if status == 'filled':
                 self.pending_orders.pop(order_id, None)
+            if self.playbook_coordinator is not None:
+                fill_act = str(decision.get('action') or '').lower()
+                fill_plan_id = str(decision.get('plan_id') or '')
+                if fill_act in {'open_long', 'open_short'} and fill_plan_id:
+                    updated_pb = await self.playbook_coordinator.mark_plan_filled(
+                        plan_id=fill_plan_id,
+                        entry_price=float(actual_trade.price),
+                        entry_quantity=float(actual_trade.quantity),
+                        as_of=snapshot.timestamp,
+                    )
+                    if updated_pb is not None:
+                        self._latest_playbook = updated_pb
+                    for sib in list(getattr(self.playbook_coordinator, '_last_voided_resting_siblings', []) or []):
+                        sib_oid = str(sib.get('order_id') or '').strip()
+                        if sib_oid:
+                            self.cancel_pending_order(sib_oid, snapshot.timestamp)
 
     def cancel_pending_order(self, order_id: str, timestamp: Optional[datetime] = None) -> bool:
         order = self.pending_orders.pop(order_id, None)
@@ -1308,6 +1966,38 @@ class BacktestEngine:
             position = self.account.get_position(symbol)
             quantity = position.quantity if position else Decimal('0')
 
+        # Playbook 自动分批止盈（TP1/TP2/TP3）在实盘等价于交易所原生限价止盈委托：
+        # 只要上一根已收盘 K 线真实触达预设 trigger_price，回测即按该目标止盈价 0 滑点 + Maker 费率精准成交，
+        # 避免因滞后到下根开盘市价平仓而凭空吃掉影线回撤滑点。
+        is_playbook_auto_tp = (
+            str(decision.get('source') or '') == 'playbook_watcher'
+            and str(decision.get('auto_action_kind') or '') in {
+                'tp1_partial_close',
+                'tp2_partial_close',
+                'tp2_full_close',
+                'tp3_full_close',
+            }
+            and action in {'reduce_long', 'close_long', 'reduce_short', 'close_short'}
+        )
+        matched_auto_tp_limit = False
+        if is_playbook_auto_tp and decision.get('trigger_price') is not None:
+            try:
+                tp_limit_price = Decimal(str(decision['trigger_price']))
+            except (ArithmeticError, TypeError, ValueError):
+                tp_limit_price = Decimal('0')
+            if tp_limit_price > 0:
+                prev_bars = (snapshot.klines or {}).get(symbol) or []
+                prev_bar = prev_bars[-1] if prev_bars else None
+                bar_touched_tp = True
+                if prev_bar is not None:
+                    if action in {'reduce_long', 'close_long'}:
+                        bar_touched_tp = prev_bar.high >= tp_limit_price
+                    else:
+                        bar_touched_tp = prev_bar.low <= tp_limit_price
+                if bar_touched_tp:
+                    current_price = tp_limit_price
+                    matched_auto_tp_limit = True
+
         # 按当前 bar 可成交量裁剪；平仓未显式给 quantity 时默认尝试全平。
         quantity = self._cap_quantity_by_participation(snapshot, symbol, quantity, current_price)
         if quantity <= 0:
@@ -1317,10 +2007,14 @@ class BacktestEngine:
         default_liquidity = self.config.strategy_config.get(
             'entryLiquidity' if is_entry else 'exitLiquidity', 'taker'
         )
-        liquidity = str(decision.get('liquidity') or default_liquidity).lower()
+        liquidity = 'maker' if matched_auto_tp_limit else str(decision.get('liquidity') or default_liquidity).lower()
         if liquidity not in {'maker', 'taker'}:
             liquidity = 'taker'
-        slippage_rate = self._effective_slippage_rate(snapshot, symbol, quantity, liquidity)
+        slippage_rate = (
+            Decimal('0')
+            if matched_auto_tp_limit
+            else self._effective_slippage_rate(snapshot, symbol, quantity, liquidity)
+        )
 
         risk_price = (
             self._predicted_execution_price(action, current_price, slippage_rate)
@@ -1401,7 +2095,7 @@ class BacktestEngine:
             if trade and decision.get('trade_plan'):
                 pos = self.account.get_position(symbol)
                 if pos:
-                    pos.trade_plan = decision['trade_plan']
+                    pos.trade_plan = dict(decision['trade_plan'])
         elif action in {'open_short', 'add_short'}:
             trade = self.account.open_short(
                 symbol=symbol,
@@ -1418,7 +2112,7 @@ class BacktestEngine:
             if trade and decision.get('trade_plan'):
                 pos = self.account.get_position(symbol)
                 if pos:
-                    pos.trade_plan = decision['trade_plan']
+                    pos.trade_plan = dict(decision['trade_plan'])
         elif action in {'reduce_long', 'close_long'}:
             trade = self.account.close_long(
                 symbol=symbol,
@@ -1431,6 +2125,15 @@ class BacktestEngine:
                 liquidity=liquidity,
                 slippage_rate=slippage_rate,
             )
+            if trade and action == 'reduce_long' and decision.get('move_sl_to_breakeven') and decision.get('breakeven_sl_price'):
+                remaining_pos = self.account.get_position(symbol)
+                if remaining_pos is not None:
+                    plan_dict = dict(remaining_pos.trade_plan or {})
+                    plan_dict['stop_loss_price'] = float(decision['breakeven_sl_price'])
+                    plan_dict['breakeven_moved'] = True
+                    if decision.get('tp2_price'):
+                        plan_dict['take_profit_price'] = float(decision['tp2_price'])
+                    remaining_pos.trade_plan = plan_dict
         elif action in {'reduce_short', 'close_short'}:
             trade = self.account.close_short(
                 symbol=symbol,
@@ -1443,6 +2146,15 @@ class BacktestEngine:
                 liquidity=liquidity,
                 slippage_rate=slippage_rate,
             )
+            if trade and action == 'reduce_short' and decision.get('move_sl_to_breakeven') and decision.get('breakeven_sl_price'):
+                remaining_pos = self.account.get_position(symbol)
+                if remaining_pos is not None:
+                    plan_dict = dict(remaining_pos.trade_plan or {})
+                    plan_dict['stop_loss_price'] = float(decision['breakeven_sl_price'])
+                    plan_dict['breakeven_moved'] = True
+                    if decision.get('tp2_price'):
+                        plan_dict['take_profit_price'] = float(decision['tp2_price'])
+                    remaining_pos.trade_plan = plan_dict
         
         if trade:
             # VirtualAccount 的 trade_type 只有 open/close；在这里保留决策的细粒度动作。
@@ -1466,6 +2178,9 @@ class BacktestEngine:
                     position_after.trade_plan['entry_intent_id'] = (
                         position_after.entry_intent_id
                     )
+                    if position_before is None and decision.get('execution_origin') == 'pending_order_fill':
+                        position_after.trade_plan['entry_fill_origin'] = 'pending_order_fill'
+                        position_after.trade_plan['entry_bar_timestamp'] = snapshot.timestamp.isoformat()
             elif not is_entry and position_after is None:
                 self._cancel_child_orders_for_position(
                     parent_position_id,
@@ -1837,7 +2552,126 @@ class BacktestEngine:
             "equity": float(self.account.equity),
             "lastAction": self._build_live_last_action(),
         }
+        if self.playbook_coordinator is not None:
+            preview["playbook"] = self._build_live_playbook_preview()
         return preview
+
+    def _build_live_playbook_preview(self) -> Dict[str, Any]:
+        """导出运行中 CIO Playbook 实时快照，供前端作战台展示计划版本、守望点位、Maker 挂单与省流效率。"""
+        pb = self._latest_playbook
+        bars = int(self._playbook_bars_evaluated or 0)
+        calls = int(self._playbook_llm_calls or 0)
+        saved_pct = round(max(0.0, (bars - calls) / bars * 100.0), 1) if bars > 0 else 0.0
+        trader_cfg = (
+            self.config.strategy_config.get("traderConfig")
+            if isinstance(self.config.strategy_config, dict)
+            and isinstance(self.config.strategy_config.get("traderConfig"), dict)
+            else {}
+        )
+        base: Dict[str, Any] = {
+            "enabled": True,
+            "barsEvaluated": bars,
+            "llmCallsMade": calls,
+            "savedRatioPct": saved_pct,
+            "playbookRevisions": int(self._playbook_revisions or (pb.version if pb else 0)),
+            "postConfirmOrderStyle": str(trader_cfg.get("postConfirmOrderStyle") or "market"),
+            "freezeTacticalReplanInPosition": bool(trader_cfg.get("freezeTacticalReplanInPosition", True)),
+            "requireCandleCloseForPositionGuard": bool(trader_cfg.get("requireCandleCloseForPositionGuard", True)),
+            "postMortemsCount": len(self._live_post_mortems),
+            "recentPostMortems": list(reversed(self._live_post_mortems[-5:])),
+            "recentEvents": list(reversed(self._playbook_events[-12:])),
+        }
+        if pb is None:
+            base.update({
+                "version": 0,
+                "capitalPosture": None,
+                "goalProgressPct": None,
+                "strategicBias": None,
+                "tacticalRegime": None,
+                "tacticalSummary": "正在等待 CIO 生成首版作战计划表...",
+                "revisionSummary": "",
+                "triggerReason": "",
+                "asOf": None,
+                "actionPlans": [],
+                "wakeupTriggers": [],
+            })
+            return base
+
+        cap = pb.capital_plan
+        sv = pb.strategic_view
+        tv = pb.tactical_view
+        base.update({
+            "version": int(pb.version),
+            "asOf": pb.as_of.isoformat() if pb.as_of else None,
+            "capitalPosture": cap.capital_posture,
+            "goalProgressPct": float(cap.goal_progress_pct),
+            "initialCapitalUsdt": float(cap.initial_capital_usdt),
+            "currentProfitUsdt": float(cap.current_profit_usdt),
+            "targetProfitUsdt": float(cap.target_profit_usdt),
+            "drawdownPct": float(cap.drawdown_pct),
+            "deployableMarginUsdt": float(cap.deployable_margin_usdt),
+            "cashReservePct": float(cap.cash_reserve_pct),
+            "maxSingleTradeRiskPct": float(cap.max_single_trade_risk_pct),
+            "strategicBias": sv.bias,
+            "macroNarrative": sv.macro_narrative,
+            "strategicTargetRange": sv.target_range,
+            "falsificationPrice": sv.falsification_price,
+            "keySupports": list(sv.key_supports or []),
+            "keyResistances": list(sv.key_resistances or []),
+            "tacticalRegime": tv.regime,
+            "tacticalSummary": tv.summary,
+            "invalidationNarrative": tv.invalidation_narrative,
+            "revisionSummary": pb.revision_summary,
+            "triggerReason": pb.trigger_reason,
+            "actionPlans": [
+                {
+                    "plan_id": p.plan_id,
+                    "symbol": p.symbol,
+                    "scenario_name": p.scenario_name,
+                    "direction": p.direction,
+                    "trigger_type": p.trigger_type,
+                    "status": p.status,
+                    "status_reason": p.status_reason,
+                    "entry_zone_low": p.entry_zone_low,
+                    "entry_zone_high": p.entry_zone_high,
+                    "order_type": p.order_type,
+                    "risk_pct_equity": p.risk_pct_equity,
+                    "requested_leverage": p.requested_leverage,
+                    "stop_loss_price": p.current_stop_loss or p.stop_loss_price,
+                    "tp1_price": p.tp1_price,
+                    "tp2_price": p.tp2_price,
+                    "tp2_executed_at": p.tp2_executed_at.isoformat() if getattr(p, "tp2_executed_at", None) else None,
+                    "tp3_price": p.tp3_price,
+                    "breakeven_moved": p.breakeven_moved,
+                    "resting_order_price": p.resting_order_price,
+                    "entry_price": p.entry_price,
+                    "thesis": p.thesis,
+                    "rationale": p.rationale,
+                    "scale_in_steps_count": len(p.scale_in_steps or []),
+                    "scale_in_count": int(p.scale_in_count or 0),
+                }
+                for p in (pb.action_plans or [])[:8]
+            ],
+            "wakeupTriggers": [
+                {
+                    "trigger_id": wt.trigger_id,
+                    "symbol": wt.symbol,
+                    "kind": wt.kind,
+                    "purpose": wt.purpose,
+                    "label": wt.label,
+                    "direction": wt.direction,
+                    "target_price": wt.target_price,
+                    "timeframe": getattr(wt, "timeframe", None),
+                    "break_level": getattr(wt, "break_level", None),
+                    "retest_zone_low": getattr(wt, "retest_zone_low", None),
+                    "retest_zone_high": getattr(wt, "retest_zone_high", None),
+                    "status": wt.status,
+                }
+                for wt in (pb.wakeup_triggers or [])
+                if wt.status in {"watching", "armed"}
+            ][:6],
+        })
+        return base
 
     def _serialize_live_open_positions(self) -> List[Dict[str, Any]]:
         """运行中当前未平持仓（含现价与浮盈）。"""
@@ -2082,9 +2916,16 @@ class BacktestEngine:
             within_range = [k for k in klist_sorted if k.timestamp <= self.config.end_time]
             if not within_range:
                 within_range = klist_sorted
+            in_window = [
+                k
+                for k in klist_sorted
+                if self.config.start_time <= k.timestamp <= self.config.end_time
+            ]
+            start_bar = in_window[0] if in_window else within_range[0]
+            bench_start = (self.benchmark_start_prices or {}).get(symbol)
             symbol_prices[symbol] = {
-                'startPrice': float(klist_sorted[0].close),
-                'endPrice': float(within_range[-1].close)
+                'startPrice': float(bench_start) if bench_start is not None else float(start_bar.open),
+                'endPrice': float(within_range[-1].close),
             }
             end_prices_decimal[symbol] = within_range[-1].close
         

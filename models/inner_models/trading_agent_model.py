@@ -90,6 +90,7 @@ class TradingAgentModel(Base):
     )
     strategy_config = Column(JSON, default=dict, comment="策略配置参数")
     remark = Column(String(255), nullable=True, comment="备注")
+    is_pinned = Column(Boolean, nullable=False, default=False, comment="是否置顶（默认进入的 Agent）")
     last_run_at = Column(DateTime, nullable=True, comment="最近运行时间")
     created_at = Column(DateTime, default=datetime.now, comment="创建时间")
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, comment="更新时间")

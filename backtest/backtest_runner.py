@@ -31,11 +31,13 @@ from core.llm.base.base_llm import BaseLLM
 from core.llm.llm_factory import ApiType, LLMFactory
 from app.v1.crud.backtest_crud import (
     get_backtest_by_id,
+    get_backtest_with_snapshot_by_id,
     update_backtest_status,
     update_backtest_result,
     batch_create_backtest_trades,
     batch_create_backtest_decisions,
     batch_create_backtest_equity,
+    delete_backtest_equity_records,
     get_existing_backtest_trade_ids,
     get_existing_backtest_decision_ids,
     get_klines,
@@ -58,12 +60,22 @@ BACKTEST_CANCEL_POLL_SECONDS = max(
 _BACKGROUND_TASKS: Dict[str, asyncio.Task] = {}
 
 
-def start_backtest_task(backtest_id: str, db) -> asyncio.Task:
-    """启动并登记后台任务，使停止接口能够真正取消对应协程。"""
+def is_backtest_task_active(backtest_id: str) -> bool:
+    """检测当前后端进程中是否仍有活跃的回测协程，用于识别后端重启后的孤儿任务。"""
+    task = _BACKGROUND_TASKS.get(backtest_id)
+    if task is not None and not task.done():
+        return True
+    if _runner is not None and _runner.is_running(backtest_id):
+        return True
+    return False
+
+
+def start_backtest_task(backtest_id: str, db, *, resume: bool = False) -> asyncio.Task:
+    """启动并登记后台任务，使停止接口能够真正取消对应协程；支持 resume=True 断点续跑。"""
     existing = _BACKGROUND_TASKS.get(backtest_id)
     if existing is not None and not existing.done():
         return existing
-    task = asyncio.create_task(run_backtest_task(backtest_id=backtest_id, db=db))
+    task = asyncio.create_task(run_backtest_task(backtest_id=backtest_id, db=db, resume=resume))
     _BACKGROUND_TASKS[backtest_id] = task
 
     def _cleanup(done: asyncio.Task) -> None:
@@ -204,12 +216,12 @@ def _freeze_backtest_runtime(backtest) -> Dict[str, Any]:
         "maker_fee": (
             getattr(backtest, "maker_fee", None)
             if getattr(backtest, "maker_fee", None) is not None
-            else Decimal("0.1")
+            else Decimal("0.02")
         ),
         "taker_fee": (
             getattr(backtest, "taker_fee", None)
             if getattr(backtest, "taker_fee", None) is not None
-            else Decimal("0.1")
+            else Decimal("0.05")
         ),
         "slippage": (
             getattr(backtest, "slippage", None)
@@ -218,6 +230,28 @@ def _freeze_backtest_runtime(backtest) -> Dict[str, Any]:
         ),
         "strategy_config": dict(getattr(backtest, "strategy_config", None) or {}),
     }
+
+
+async def _build_managed_playbook_llms_for_backtest(
+    session: AsyncSession,
+    user_id: str,
+    agent_id: Optional[str],
+    strategy_config: Optional[Dict[str, Any]] = None,
+) -> tuple[Optional[BaseLLM], Optional[BaseLLM], Dict[str, Any]]:
+    """构造回测双脑 Playbook LLM（planner_llm 负责 4H+ 主计划，executor_llm 负责盘中执行核验）。"""
+    from app.v1.services.managed_llm_service import build_playbook_llm_pair
+
+    agent_llm_model_id = None
+    if agent_id:
+        agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
+        agent_llm_model_id = agent.llm_model_id if agent else None
+
+    return await build_playbook_llm_pair(
+        session,
+        strategy_config,
+        agent_llm_model_id=agent_llm_model_id,
+        temperature=0.0,
+    )
 
 
 async def _build_managed_llm_for_backtest(
@@ -356,9 +390,11 @@ def _compute_kline_fetch_start(start_time: datetime, interval: str) -> datetime:
     计算 K 线拉取的起始时间（向前扩展 lookback）
     回测仍只模拟 [start_time, end_time]，但需要更早的数据：
     - 指标预热（MA20/MACD 等）
-    - 决策 LLM 多周期 K 线（15m/1h/4h）聚合上下文
+    - 决策 LLM 多周期 K 线（15m/1h/4h/1d）聚合上下文：1h 及以上周期优先预热 30 天，为 4H/1D 战略锚提供充足样本
     """
-    return kline_context_start(start_time, interval)
+    iv = str(interval or "").strip().lower()
+    lookback_days = 30 if iv in {"1h", "2h", "4h", "6h", "12h", "1d"} else KLINE_CONTEXT_LOOKBACK_DAYS
+    return kline_context_start(start_time, interval, days=lookback_days)
 
 
 def _kline_query_limit(start_time: datetime, end_time: datetime, interval: str) -> int:
@@ -502,8 +538,9 @@ def _engine_progress_snapshot(
     message: str,
     detail: Optional[Dict[str, Any]] = None,
     live_preview: Optional[Dict[str, Any]] = None,
+    checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """写入 backtest_tasks.progress_snapshot，供进度接口与前端展示。"""
+    """写入 backtest_tasks.progress_snapshot，供进度接口、前端展示与中断断点恢复。"""
     snap: Dict[str, Any] = {
         "currentTime": current_time.isoformat(),
         "message": message,
@@ -520,6 +557,8 @@ def _engine_progress_snapshot(
             snap["intervalSeconds"] = detail["intervalSeconds"]
     if live_preview is not None:
         snap["livePreview"] = live_preview
+    if checkpoint is not None:
+        snap["checkpoint"] = checkpoint
     return snap
 
 
@@ -555,6 +594,7 @@ async def _write_progress_with_isolated_session(
                 raise asyncio.CancelledError()
             eng = engine_ref.get("engine")
             live_preview = None
+            checkpoint = None
             if eng is not None:
                 pending_trade_count = await _persist_new_trades(
                     progress_session,
@@ -569,8 +609,20 @@ async def _write_progress_with_isolated_session(
                     persisted_decision_count,
                 )
                 live_preview = eng.build_live_preview()
+                if detail and detail.get("nextTime") and detail.get("currentStep") is not None:
+                    try:
+                        checkpoint = eng.export_checkpoint(
+                            next_time=datetime.fromisoformat(str(detail["nextTime"])),
+                            current_step=int(detail["currentStep"]),
+                        )
+                    except Exception as ck_err:
+                        logger.warning(f"导出回测断点失败(不影响继续执行): {ck_err}")
             snapshot = _engine_progress_snapshot(
-                current_time, message, detail, live_preview=live_preview
+                current_time,
+                message,
+                detail,
+                live_preview=live_preview,
+                checkpoint=checkpoint,
             )
             updated = await update_backtest_status(
                 progress_session,
@@ -936,11 +988,68 @@ class BacktestRunner:
                         ),
                     )
                 
+                # 若为 trader 模式且启用计划驱动 CIO（usePlaybook），装配与实盘一致的 PlaybookCoordinator
+                playbook_coordinator = None
+                trader_cfg = strategy_config.get("traderConfig") if isinstance(strategy_config.get("traderConfig"), dict) else {}
+                active_llm = managed_llm or getattr(trading_agent, "llm", None)
+                if decision_mode == "trader" and bool(trader_cfg.get("usePlaybook", True)) and active_llm is not None:
+                    from trader.playbook import InMemoryPlaybookStore, PlaybookCIOAgent, PlaybookCoordinator
+
+                    planner_llm_bt, executor_llm_bt, pair_meta_bt = await _build_managed_playbook_llms_for_backtest(
+                        session=session,
+                        user_id=backtest_runtime["user_id"],
+                        agent_id=backtest_runtime["agent_id"],
+                        strategy_config=strategy_config,
+                    )
+                    if planner_llm_bt is None:
+                        planner_llm_bt = active_llm
+                    if executor_llm_bt is None:
+                        executor_llm_bt = active_llm
+
+                    bt_strategy_cfg = dict(strategy_config)
+                    bt_trader_cfg = dict(trader_cfg)
+                    # 回测初始资金优先使用本次回测任务设定的 initial_capital，避免与 Agent 实盘小资金配置错配导致开局误判 goal_achieved
+                    bt_initial_cap = float(backtest_runtime["initial_capital"])
+                    orig_initial_cap = float(bt_strategy_cfg.get("initialCapital") or 0)
+                    bt_strategy_cfg["initialCapital"] = bt_initial_cap
+                    tp_cfg = bt_strategy_cfg.get("targetProfit")
+                    if (
+                        isinstance(tp_cfg, dict)
+                        and str(tp_cfg.get("type") or "").lower() == "fixed"
+                        and orig_initial_cap > 0
+                        and bt_initial_cap > 0
+                        and abs(bt_initial_cap - orig_initial_cap) / orig_initial_cap > 0.01
+                    ):
+                        tp_copy = dict(tp_cfg)
+                        try:
+                            tp_copy["value"] = round(float(tp_copy.get("value") or 0) * (bt_initial_cap / orig_initial_cap), 2)
+                        except (TypeError, ValueError):
+                            pass
+                        bt_strategy_cfg["targetProfit"] = tp_copy
+                    # 回测模拟账户中允许将 shadow 默认升级为模拟执行，避免回测全程零成交
+                    if str(bt_trader_cfg.get("executionMode") or "shadow").lower() == "shadow":
+                        bt_trader_cfg["executionMode"] = "live"
+                    bt_strategy_cfg["traderConfig"] = bt_trader_cfg
+                    playbook_coordinator = PlaybookCoordinator(
+                        agent_id=str(backtest_runtime["agent_id"] or f"bt-{backtest_id}"),
+                        session_id=f"backtest:{backtest_id}",
+                        store=InMemoryPlaybookStore(),
+                        cio_agent=PlaybookCIOAgent(
+                            llm=executor_llm_bt,
+                            planner_llm=planner_llm_bt,
+                            planner_model_name=pair_meta_bt.get("planner_model_name") or managed_llm_model_name,
+                            executor_model_name=pair_meta_bt.get("executor_model_name") or managed_llm_model_name,
+                            strategy_config=bt_strategy_cfg,
+                        ),
+                        strategy_config=bt_strategy_cfg,
+                    )
+
                 # 创建回测引擎
                 engine = BacktestEngine(
                     config=config,
                     decision_callback=decision_callback,
-                    progress_callback=progress_callback
+                    progress_callback=progress_callback,
+                    playbook_coordinator=playbook_coordinator,
                 )
                 engine_ref["engine"] = engine
                 
@@ -1210,33 +1319,45 @@ def get_backtest_runner(session_factory) -> BacktestRunner:
     return _runner
 
 
-async def run_backtest_task(backtest_id: str, db):
+async def run_backtest_task(backtest_id: str, db, *, resume: bool = False):
     """
-    独立的回测任务执行函数，用于 BackgroundTasks
+    独立的回测任务执行函数，用于 BackgroundTasks（支持 resume=True 从断点续跑）
     
     Args:
         backtest_id: 回测任务 ID
         db: 数据库实例 (app.state.db)
+        resume: 是否尝试从 progress_snapshot.checkpoint 断点恢复
     """
     async with db.get_session() as session:
         lease_task: Optional[asyncio.Task] = None
         cancel_watch_task: Optional[asyncio.Task] = None
         try:
-            # 获取回测任务
-            backtest = await get_backtest_by_id(session, backtest_id)
+            # 获取回测任务（恢复模式需读取完整 progress_snapshot）
+            backtest = (
+                await get_backtest_with_snapshot_by_id(session, backtest_id)
+                if resume
+                else await get_backtest_by_id(session, backtest_id)
+            )
             if not backtest:
                 logger.error(f"回测任务不存在: {backtest_id}")
                 return
             if backtest.status == BacktestStatus.CANCELLED:
                 logger.info(f"回测任务启动前已取消: {backtest_id}")
                 return
+            resume_checkpoint: Optional[Dict[str, Any]] = None
+            initial_progress = 0
+            if resume and isinstance(backtest.progress_snapshot, dict):
+                raw_ck = backtest.progress_snapshot.get("checkpoint")
+                if isinstance(raw_ck, dict) and raw_ck.get("next_time"):
+                    resume_checkpoint = dict(raw_ck)
+                    initial_progress = int(backtest.progress or 0)
             backtest_runtime = _freeze_backtest_runtime(backtest)
             
-            # 更新状态为运行中
+            # 更新状态为运行中（断点恢复保留已有进度）
             claimed = await update_backtest_status(
                 session, backtest_id,
                 BacktestStatus.RUNNING,
-                progress=0
+                progress=initial_progress
             )
             await session.commit()
             if claimed is None or claimed.status != BacktestStatus.RUNNING:
@@ -1294,7 +1415,7 @@ async def run_backtest_task(backtest_id: str, db):
             )
             
             # 进度写入：进一步降频，减少运行中高频 commit 对回测速度的影响
-            last_progress = 0
+            last_progress = initial_progress
             last_commit_mono = 0.0
             _persisted_trade_count = [0]
             _persisted_decision_count = [0]
@@ -1434,7 +1555,67 @@ async def run_backtest_task(backtest_id: str, db):
             
             decision_callback = agent_decision_callback
             
-            if decision_mode == "trader":
+            # 若为 trader 模式且启用计划驱动 CIO（usePlaybook），装配与实盘一致的 PlaybookCoordinator
+            playbook_coordinator = None
+            trader_cfg = (
+                strategy_config.get("traderConfig")
+                if isinstance(strategy_config.get("traderConfig"), dict)
+                else {}
+            )
+            active_llm = managed_llm or getattr(trading_agent, "llm", None)
+            if decision_mode == "trader" and bool(trader_cfg.get("usePlaybook", True)) and active_llm is not None:
+                from trader.playbook import InMemoryPlaybookStore, PlaybookCIOAgent, PlaybookCoordinator
+
+                planner_llm_bt, executor_llm_bt, pair_meta_bt = await _build_managed_playbook_llms_for_backtest(
+                    session=session,
+                    user_id=backtest_runtime["user_id"],
+                    agent_id=backtest_runtime["agent_id"],
+                    strategy_config=strategy_config,
+                )
+                if planner_llm_bt is None:
+                    planner_llm_bt = active_llm
+                if executor_llm_bt is None:
+                    executor_llm_bt = active_llm
+
+                bt_strategy_cfg = dict(strategy_config)
+                bt_trader_cfg = dict(trader_cfg)
+                # 回测初始资金优先使用本次回测任务设定的 initial_capital，避免与 Agent 实盘小资金配置错配导致开局误判 goal_achieved
+                bt_initial_cap = float(backtest_runtime["initial_capital"])
+                orig_initial_cap = float(bt_strategy_cfg.get("initialCapital") or 0)
+                bt_strategy_cfg["initialCapital"] = bt_initial_cap
+                tp_cfg = bt_strategy_cfg.get("targetProfit")
+                if (
+                    isinstance(tp_cfg, dict)
+                    and str(tp_cfg.get("type") or "").lower() == "fixed"
+                    and orig_initial_cap > 0
+                    and bt_initial_cap > 0
+                    and abs(bt_initial_cap - orig_initial_cap) / orig_initial_cap > 0.01
+                ):
+                    tp_copy = dict(tp_cfg)
+                    try:
+                        tp_copy["value"] = round(float(tp_copy.get("value") or 0) * (bt_initial_cap / orig_initial_cap), 2)
+                    except (TypeError, ValueError):
+                        pass
+                    bt_strategy_cfg["targetProfit"] = tp_copy
+                # 回测模拟账户中允许将 shadow 默认升级为模拟执行，避免回测全程零成交
+                if str(bt_trader_cfg.get("executionMode") or "shadow").lower() == "shadow":
+                    bt_trader_cfg["executionMode"] = "live"
+                bt_strategy_cfg["traderConfig"] = bt_trader_cfg
+                playbook_coordinator = PlaybookCoordinator(
+                    agent_id=str(backtest_runtime["agent_id"] or f"bt-{backtest_id}"),
+                    session_id=f"backtest:{backtest_id}",
+                    store=InMemoryPlaybookStore(),
+                    cio_agent=PlaybookCIOAgent(
+                        llm=executor_llm_bt,
+                        planner_llm=planner_llm_bt,
+                        planner_model_name=pair_meta_bt.get("planner_model_name") or managed_llm_model_name,
+                        executor_model_name=pair_meta_bt.get("executor_model_name") or managed_llm_model_name,
+                        strategy_config=bt_strategy_cfg,
+                    ),
+                    strategy_config=bt_strategy_cfg,
+                )
+                logger.info("使用新版 CIO 计划驱动引擎 (PlaybookCoordinator)")
+            elif decision_mode == "trader":
                 logger.info("使用自主交易员模式 (BacktestTradingAgent)")
             else:
                 logger.info("使用规则策略模式 (BacktestTradingAgent)")
@@ -1443,7 +1624,8 @@ async def run_backtest_task(backtest_id: str, db):
             engine = BacktestEngine(
                 config=config,
                 decision_callback=decision_callback,
-                progress_callback=progress_callback
+                progress_callback=progress_callback,
+                playbook_coordinator=playbook_coordinator,
             )
             engine_ref["engine"] = engine
             
@@ -1527,9 +1709,12 @@ async def run_backtest_task(backtest_id: str, db):
                 if cache_mode == "record"
                 else nullcontext(None)
             )
-            logger.info(f"回测 LLM 响应处理模式: {cache_mode}")
+            logger.info(
+                f"回测 LLM 响应处理模式: {cache_mode}, "
+                f"resume={'checkpoint' if resume_checkpoint else 'fresh'}"
+            )
             with cache_context as replay_cache:
-                result = await engine.run()
+                result = await engine.run(resume_checkpoint=resume_checkpoint)
             from backtest.experiment_manifest import build_experiment_manifest
 
             result.statistics["experimentMetadata"] = build_experiment_manifest(
@@ -1551,8 +1736,9 @@ async def run_backtest_task(backtest_id: str, db):
                 _persisted_decision_count,
             )
             
-            # 保存权益曲线
+            # 保存权益曲线（幂等清理后全量写入，兼容中断恢复）
             if result.equity_curve:
+                await delete_backtest_equity_records(session, backtest_id)
                 equity_data = []
                 for i, eq in enumerate(result.equity_curve):
                     benchmark = None

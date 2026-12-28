@@ -20,6 +20,7 @@ from models.inner_models.backtest_model import (
 from app.v1.crud.backtest_crud import (
     get_backtests,
     get_backtest_by_id,
+    get_backtest_with_snapshot_by_id,
     get_backtest_by_id_and_user,
     get_backtest_detail_by_id_and_user,
     get_backtest_progress_by_id_and_user,
@@ -29,6 +30,7 @@ from app.v1.crud.backtest_crud import (
     update_backtest,
     update_backtest_status,
     update_backtest_result,
+    reset_backtest_for_resume,
     delete_backtest,
     get_backtest_trades,
     count_backtest_trades,
@@ -190,6 +192,8 @@ class BacktestService:
                 msg = "回测已取消"
             else:
                 msg = ""
+        from backtest.backtest_runner import is_backtest_task_active
+
         return {
             "status": status.value,
             "progress": progress_row.get("progress") or 0,
@@ -198,6 +202,9 @@ class BacktestService:
             "currentStep": snap.get("currentStep"),
             "totalSteps": snap.get("totalSteps"),
             "intervalSeconds": snap.get("intervalSeconds"),
+            "workerAlive": is_backtest_task_active(backtest_id),
+            "hasCheckpoint": bool(snap.get("hasCheckpoint")),
+            "checkpointStep": snap.get("checkpointStep"),
             "livePreview": snap.get("livePreview"),
         }
     
@@ -238,6 +245,42 @@ class BacktestService:
         
         logger.info(f"停止回测任务: {backtest_id}")
         return True, "回测已停止"
+
+    async def prepare_resume(
+        self,
+        session: AsyncSession,
+        backtest_id: str,
+        user_id: str,
+    ) -> Tuple[bool, str, bool, Optional[int]]:
+        """校验并重置被中断的回测任务，准备从断点恢复（无断点时从起点安全恢复）。"""
+        from backtest.backtest_runner import is_backtest_task_active
+
+        backtest = await get_backtest_with_snapshot_by_id(session, backtest_id)
+        if not backtest or str(backtest.user_id) != str(user_id):
+            return False, "回测任务不存在", False, None
+
+        if backtest.status == BacktestStatus.COMPLETED:
+            return False, "回测任务已完成，无需恢复", False, None
+
+        if backtest.status in (BacktestStatus.RUNNING, BacktestStatus.PENDING) and is_backtest_task_active(backtest_id):
+            return False, "回测任务仍在正常运行中，无需恢复", False, None
+
+        snap = backtest.progress_snapshot if isinstance(backtest.progress_snapshot, dict) else {}
+        ck = snap.get("checkpoint") if isinstance(snap.get("checkpoint"), dict) else None
+        has_checkpoint = bool(ck and ck.get("next_time"))
+        checkpoint_step = int(ck.get("current_step")) if has_checkpoint and ck.get("current_step") is not None else None
+
+        await reset_backtest_for_resume(
+            session=session,
+            backtest_id=backtest_id,
+            preserve_snapshot=has_checkpoint,
+        )
+        if has_checkpoint:
+            msg = f"已从断点（第 {checkpoint_step or 0} 步）恢复回测任务"
+        else:
+            msg = "未检测到历史断点快照，已从起点恢复执行"
+        logger.info(f"准备恢复回测任务: {backtest_id}, has_checkpoint={has_checkpoint}, step={checkpoint_step}")
+        return True, msg, has_checkpoint, checkpoint_step
     
     async def delete(
         self,
@@ -470,16 +513,22 @@ class BacktestService:
         max_drawdown = None
         win_rate = None
         
-        if backtest.result_statistics:
+        # 优先使用列表查询在 DB 侧抽取的轻量标量摘要，避免触发对 result_statistics 大 JSON 的延迟回表加载
+        stats = getattr(backtest, "_list_stats_summary", None)
+        if stats is None:
             stats = backtest.result_statistics
+        if stats:
             total_return = stats.get('totalReturn')
             max_drawdown = stats.get('maxDrawdown')
             win_rate = stats.get('winRate')
         
+        from backtest.backtest_runner import is_backtest_task_active
+
         return {
             "id": backtest.id,
             "name": backtest.name,
             "status": backtest.status.value,
+            "workerAlive": is_backtest_task_active(backtest.id),
             "agentId": backtest.agent_id,
             "agentName": backtest.agent_name,
             "exchange": backtest.exchange,
@@ -632,11 +681,16 @@ class BacktestService:
         ) and progress_snapshot:
             running_progress = progress_snapshot
 
+        from backtest.backtest_runner import is_backtest_task_active
+
         return {
             "id": backtest.id,
             "name": backtest.name,
             "status": backtest.status.value,
             "progress": backtest.progress,
+            "workerAlive": is_backtest_task_active(backtest.id),
+            "hasCheckpoint": bool((progress_snapshot or {}).get("hasCheckpoint")),
+            "checkpointStep": (progress_snapshot or {}).get("checkpointStep"),
             "createdAt": backtest.created_at.isoformat(),
             "startedAt": backtest.started_at.isoformat() if backtest.started_at else None,
             "completedAt": backtest.completed_at.isoformat() if backtest.completed_at else None,

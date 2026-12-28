@@ -88,9 +88,14 @@ function onSubmit(payload: CreateNewsIntelligenceAgentDto) {
     : newsIntelligenceApi.create(payload)
 
   run
-    .then(() => {
+    .then((saved) => {
       ElMessage.success(isEdit.value ? '保存成功' : '创建成功')
-      router.push('/news-intelligence')
+      const targetId = saved?.id || (route.params.id as string | undefined)
+      if (targetId) {
+        router.push({ path: '/news-intelligence', query: { agent: targetId } })
+      } else {
+        router.push('/news-intelligence')
+      }
     })
     .catch((e: any) => ElMessage.error(e?.message ?? (isEdit.value ? '保存失败' : '创建失败')))
     .finally(() => {
@@ -121,14 +126,14 @@ watch(
 <style scoped>
 .ni-form-page {
   width: 100%;
-  max-width: 1180px;
+  max-width: 880px;
   margin: 0 auto;
-  padding: 0 8px 32px;
+  padding: 20px 24px 36px;
   box-sizing: border-box;
 }
 
 .page-header {
-  margin-bottom: 24px;
+  margin-bottom: 20px;
 }
 
 .header-row {
@@ -138,7 +143,7 @@ watch(
 .back-btn {
   padding-left: 0;
   color: var(--color-text-secondary);
-  font-size: 14px;
+  font-size: 13.5px;
 }
 
 .back-btn:hover {
@@ -147,28 +152,28 @@ watch(
 
 .page-title {
   margin: 0;
-  font-size: 1.5rem;
-  font-weight: 600;
+  font-size: 22px;
+  font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--color-text-primary);
   line-height: 1.3;
 }
 
 .page-desc {
-  margin: 10px 0 0;
-  max-width: 720px;
+  margin: 6px 0 0;
+  max-width: 680px;
   font-size: 13px;
   line-height: 1.55;
-  color: var(--color-text-secondary);
+  color: var(--color-text-muted);
 }
 
 .form-shell {
   background: var(--color-bg-card);
-  
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   padding: 28px 32px 0;
   border: 1px solid var(--color-border);
+  overflow: hidden;
 }
 
 .form-actions {
@@ -177,10 +182,10 @@ watch(
   align-items: center;
   gap: 12px;
   margin: 0 -32px;
-  padding: 20px 32px 24px;
+  padding: 16px 32px;
   border-top: 1px solid var(--color-border);
   background: var(--color-bg-card);
-  box-shadow: 0 -12px 24px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 -6px 16px rgba(15, 23, 42, 0.04);
   position: sticky;
   bottom: 0;
   z-index: 2;

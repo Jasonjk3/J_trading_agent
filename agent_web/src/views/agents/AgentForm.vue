@@ -25,9 +25,20 @@
             <el-option
               v-for="acc in exchangeAccounts"
               :key="acc.id"
-              :label="exchangeLabel(acc.exchange) + (acc.remark ? ` - ${acc.remark}` : '')"
+              :label="`${exchangeLabel(acc.exchange)} [${acc.isSandbox ? '模拟盘' : '实盘'}]${acc.remark ? ` - ${acc.remark}` : ''}`"
               :value="acc.id"
-            />
+            >
+              <div class="exchange-option">
+                <span>{{ exchangeLabel(acc.exchange) }}{{ acc.remark ? ` - ${acc.remark}` : '' }}</span>
+                <el-tag
+                  :type="acc.isSandbox ? 'warning' : 'danger'"
+                  size="small"
+                  effect="dark"
+                >
+                  {{ acc.isSandbox ? '模拟盘' : '实盘' }}
+                </el-tag>
+              </div>
+            </el-option>
           </el-select>
         </el-form-item>
         <el-form-item class="span-full" label="备注" prop="remark">
@@ -48,11 +59,12 @@
           </template>
           <div class="strategy-panel-wrap">
             <p class="strategy-intro">
-              核心参数将参与下单与风控推导；交易对、风格与周期对信号频率影响最大。
+              先选择运行模式（CIO 计划驱动或规则策略），再划定授权标的、资金目标与硬性风控底线。
             </p>
             <StrategyConfigPanel
               ref="strategyConfigRef"
               v-model="form.strategyConfig"
+              @navigate="emit('navigate', $event)"
             />
           </div>
         </el-collapse-item>
@@ -84,7 +96,7 @@ const emit = defineEmits<{
 const formRef = ref<FormInstance>()
 const strategyConfigRef = ref<InstanceType<typeof StrategyConfigPanel>>()
 const exchangeAccounts = ref<ExchangeAccountListItem[]>([])
-const expandedPanels = ref<string[]>([])
+const expandedPanels = ref<string[]>(['strategy'])
 const loadingExchanges = ref(false)
 
 const form = reactive<CreateAgentDto & { strategyConfig?: StrategyConfig }>({
@@ -322,5 +334,13 @@ defineExpose({ validateAndEmit, loadExchangeAccounts })
 
 .config-link:hover {
   text-decoration: underline;
+}
+
+.exchange-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
 }
 </style>

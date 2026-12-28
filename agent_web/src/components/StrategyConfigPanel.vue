@@ -7,314 +7,123 @@
       label-position="top"
       class="config-form"
     >
-      <div class="config-section">
-        <h4 class="section-title">核心配置</h4>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="12">
-            <el-form-item label="交易对" prop="symbols">
-              <el-select
-                v-model="form.symbols"
-                multiple
-                filterable
-                allow-create
-                default-first-option
-                placeholder="请至少选择一个交易对（如 BTCUSDT）"
-                style="width: 100%"
-              >
-                <el-option
-                  v-for="symbol in commonSymbols"
-                  :key="symbol"
-                  :label="symbol"
-                  :value="symbol"
-                />
-              </el-select>
-              <div class="field-hint">系统会基于你的选择推导完整风控与交易参数；止盈/止损由策略引擎执行</div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="交易风格" prop="tradingStyle">
-              <el-radio-group v-model="form.tradingStyle" class="style-radio-group">
-                <el-radio-button value="conservative">
-                  <div class="style-option">
-                    <span class="style-name">稳定</span>
-                    <span class="style-desc">低风险，仅允许 1x</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="balanced">
-                  <div class="style-option">
-                    <span class="style-name">均衡</span>
-                    <span class="style-desc">杠杆可用可不用</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="aggressive">
-                  <div class="style-option">
-                    <span class="style-name">激进</span>
-                    <span class="style-desc">每笔至少使用 2x</span>
-                  </div>
-                </el-radio-button>
-              </el-radio-group>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="12">
-            <el-form-item label="初始本金" prop="initialCapital">
-              <div class="input-with-unit">
-                <el-input-number
-                  v-model="form.initialCapital"
-                  :min="10"
-                  :max="100000000"
-                  :precision="2"
-                  :step="100"
-                  :controls="true"
-                  controls-position="right"
-                />
-                <span class="input-unit">USDT</span>
-              </div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="交易周期">
-              <div class="fixed-mode-card">
-                <div class="fixed-mode-card__title">短线</div>
-                <div class="fixed-mode-card__desc">当前策略统一按短线执行，重点捕捉日内到 1 天内的趋势延续与震荡回归机会。</div>
-              </div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="12">
-            <el-form-item label="目标利润" prop="targetProfit.value">
-              <div class="target-profit-row">
-                <el-radio-group v-model="form.targetProfit.type" class="target-profit-type">
-                  <el-radio-button value="percentage">本金百分比</el-radio-button>
-                  <el-radio-button value="fixed">固定金额</el-radio-button>
-                </el-radio-group>
-
-                <div class="input-with-unit">
-                  <el-input-number
-                    v-model="form.targetProfit.value"
-                    :min="0"
-                    :max="100000000"
-                    :precision="2"
-                    :step="1"
-                    :controls="true"
-                    controls-position="right"
-                  />
-                  <span class="input-unit">{{ form.targetProfit.type === 'percentage' ? '%' : 'USDT' }}</span>
-                </div>
-              </div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="最小单次交易金额" prop="minOrderAmount">
-              <div class="input-with-unit">
-                <el-input-number
-                  v-model="form.minOrderAmount"
-                  :min="1"
-                  :max="form.maxOrderAmount || 100000000"
-                  :precision="2"
-                  :step="10"
-                  :controls="true"
-                  controls-position="right"
-                />
-                <span class="input-unit">USDT</span>
-              </div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="12">
-            <el-form-item label="单笔最大保证金" prop="maxOrderAmount">
-              <div class="input-with-unit">
-                <el-input-number
-                  v-model="form.maxOrderAmount"
-                  :min="form.minOrderAmount || 1"
-                  :max="100000000"
-                  :precision="2"
-                  :step="100"
-                  :controls="true"
-                  controls-position="right"
-                />
-                <span class="input-unit">USDT</span>
-              </div>
-              <div class="field-hint">限制单笔占用保证金；订单名义价值可按最终批准杠杆放大。</div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="最大保证金占用" prop="maxPositionRatio">
-              <div class="input-with-unit">
-                <el-input-number
-                  v-model="form.maxPositionRatio"
-                  :min="1"
-                  :max="100"
-                  :precision="1"
-                  :step="5"
-                  :controls="true"
-                  controls-position="right"
-                />
-                <span class="input-unit">%</span>
-              </div>
-              <div class="field-hint">全部持仓保证金合计不得超过账户权益的该比例；独立于交易风格设置。</div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="默认减仓比例" prop="reducePositionRatio">
-              <div class="input-with-unit">
-                <el-input-number
-                  v-model="form.reducePositionRatio"
-                  :min="1"
-                  :max="100"
-                  :precision="1"
-                  :step="5"
-                  :controls="true"
-                  controls-position="right"
-                />
-                <span class="input-unit">%</span>
-              </div>
-              <div class="field-hint">触发减仓时，系统按当前持仓数量的该比例执行；模型不能自拟数量。</div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="12">
-            <el-form-item label="最大杠杆倍数" prop="maxLeverage">
-              <el-select
-                v-model="form.maxLeverage"
-                placeholder="选择最大杠杆"
-                style="width: 100%"
-                :disabled="form.tradingStyle === 'conservative'"
-              >
-                <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive'" />
-                <el-option :value="2" label="2x" />
-                <el-option :value="3" label="3x" />
-                <el-option :value="5" label="5x" />
-                <el-option :value="10" label="10x" />
-                <el-option :value="20" label="20x" />
-                <el-option :value="50" label="50x" />
-                <el-option :value="100" label="100x" />
-                <el-option :value="125" label="125x" />
-              </el-select>
-              <div class="field-hint">{{ leveragePolicyHint }}</div>
-            </el-form-item>
-          </el-col>
-
-          <el-col :xs="24" :md="12">
-            <el-form-item label="持仓方向" prop="positionDirection">
-              <el-radio-group v-model="form.positionDirection" class="style-radio-group">
-                <el-radio-button value="both">
-                  <div class="style-option">
-                    <span class="style-name">均可</span>
-                    <span class="style-desc">做多、做空均可</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="long_only">
-                  <div class="style-option">
-                    <span class="style-name">仅做多</span>
-                    <span class="style-desc">只开多单</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="short_only">
-                  <div class="style-option">
-                    <span class="style-name">仅做空</span>
-                    <span class="style-desc">只开空单</span>
-                  </div>
-                </el-radio-button>
-              </el-radio-group>
-            </el-form-item>
-          </el-col>
-        </el-row>
-      </div>
-
-      <div class="config-section">
-        <h4 class="section-title">市场策略</h4>
-
-        <el-row :gutter="24">
-          <el-col :xs="24" :md="24">
-            <el-form-item label="市场模式" prop="marketMode">
-              <el-radio-group v-model="form.marketMode" class="style-radio-group">
-                <el-radio-button value="auto">
-                  <div class="style-option">
-                    <span class="style-name">自动识别</span>
-                    <span class="style-desc">在趋势与震荡之间切换</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="trend_only">
-                  <div class="style-option">
-                    <span class="style-name">仅趋势</span>
-                    <span class="style-desc">只做顺势跟随</span>
-                  </div>
-                </el-radio-button>
-                <el-radio-button value="range_only">
-                  <div class="style-option">
-                    <span class="style-name">仅震荡</span>
-                    <span class="style-desc">只做区间回归</span>
-                  </div>
-                </el-radio-button>
-              </el-radio-group>
-              <div class="field-hint">`auto` 会先判断更像趋势市还是震荡市，再选择对应策略；具体震荡阈值、轨道容忍和止盈方式由系统按交易风格自动设定。</div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-      </div>
-
+      <!-- 1. 顶部先选决策模式：CIO 计划驱动 vs 规则策略（两套独立配置） -->
       <div class="config-section decision-mode-section">
-        <h4 class="section-title">决策模式</h4>
-        <p class="section-kicker">选择 Agent 如何生成交易决策；规则模式可复现、无大模型费用。</p>
+        <h4 class="section-title">运行模式</h4>
+        <p class="section-kicker">选择 Agent 的核心决策方式；两种模式拥有各自独立的配置项。</p>
 
-        <el-form-item label="模式" prop="decisionMode">
+        <el-form-item prop="decisionMode" class="mode-picker-item">
           <div class="decision-options">
             <button
               type="button"
               class="decision-card"
               :class="{ 'decision-card--active': form.decisionMode === 'trader' }"
-              @click="form.decisionMode = 'trader'"
+              @click="selectDecisionMode('trader')"
             >
-              <span class="decision-card__title">AI 交易员</span>
-              <span class="decision-card__desc">自主形成观点和交易计划，仅受账户硬风控约束</span>
+              <span class="decision-card__title">AI 首席投资官（CIO 计划驱动）</span>
+              <span class="decision-card__desc">
+                只需划定本金、盈利目标与安全红线；长短期行情研判、点位计划、分批止盈移保本与平仓复盘完全由 CIO 自主决定
+              </span>
             </button>
             <button
               type="button"
               class="decision-card"
               :class="{ 'decision-card--active': form.decisionMode === 'rule' }"
-              @click="form.decisionMode = 'rule'"
+              @click="selectDecisionMode('rule')"
             >
-              <span class="decision-card__title">规则策略</span>
-              <span class="decision-card__desc">传统指标规则组合，回测可复现、无 API 费用</span>
+              <span class="decision-card__title">规则策略（确定性量化引擎）</span>
+              <span class="decision-card__desc">
+                按预设技术指标规则组合执行，确定性强、回测 100% 可复现、零大模型 API 费用
+              </span>
             </button>
           </div>
         </el-form-item>
+      </div>
 
-        <template v-if="form.decisionMode === 'trader'">
-          <el-form-item label="订单执行">
-            <el-radio-group v-model="traderExecutionMode">
-              <el-radio-button value="shadow">影子观察</el-radio-button>
-              <el-radio-button value="live">允许实盘</el-radio-button>
-            </el-radio-group>
-            <p class="field-hint">
-              影子观察只保存观点、计划和订单意图；允许实盘后仍必须通过 RiskKernel。
-            </p>
-          </el-form-item>
-          <el-row :gutter="20">
-            <el-col :xs="24" :md="14">
-              <el-form-item label="决策 LLM" prop="decisionLlmModelId">
+      <!-- ==================== 模式 A：AI 首席投资官（CIO 计划驱动，极简 4H+ 波段狙击） ==================== -->
+      <template v-if="form.decisionMode === 'trader'">
+        <!-- 极简 4H+ 波段狙击模式总开关 -->
+        <div class="config-section sniper-mode-banner">
+          <div class="sniper-mode-banner__top">
+            <div>
+              <div class="sniper-mode-banner__title-row">
+                <h4 class="section-title" style="margin-bottom: 0">极简 4H+ 波段狙击模式</h4>
+                <el-tag size="small" type="success" effect="dark">推荐默认 · 零套娃直挂</el-tag>
+              </div>
+              <p class="section-kicker" style="margin: 6px 0 0">
+                唯一顶级主脑专注 4H/1D 大波段 → 直接挂出交易所 Maker 限价单 + 原生 OCO，省去盘中二次终审与情绪干预；
+                仓位按三维公式确定性缩放：<b>实际风险 = 基准风险 × 1D顺逆共振(1.0 / 0.75 / 0.5) × 资金阶段(1.0 / 0.5)</b>。
+              </p>
+            </div>
+            <el-switch
+              v-model="sniperMode"
+              active-text="极简狙击"
+              inactive-text="专家传统"
+              size="large"
+            />
+          </div>
+        </div>
+
+        <!-- 5 大核心物理旋钮（无论极简还是专家模式均置顶可见） -->
+        <div class="config-section">
+          <div class="section-head-row">
+            <h4 class="section-title">核心物理旋钮（只需填好这 5 项即可开跑）</h4>
+            <span class="section-badge">5 项硬授权</span>
+          </div>
+          <p class="section-kicker">
+            其余趋势研判、顺逆降仓、分批止盈移保本、连损半仓止血与宏观数据避险全部由引擎确定性接管。
+          </p>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="1. 授权交易对" prop="symbols">
+                <el-select
+                  v-model="form.symbols"
+                  multiple
+                  filterable
+                  allow-create
+                  default-first-option
+                  placeholder="请至少选择一个交易对（如 ETHUSDT）"
+                  style="width: 100%"
+                >
+                  <el-option-group
+                    v-for="group in symbolGroups"
+                    :key="group.label"
+                    :label="group.label"
+                  >
+                    <el-option
+                      v-for="opt in group.options"
+                      :key="opt.value"
+                      :label="opt.label"
+                      :value="opt.value"
+                    />
+                  </el-option-group>
+                </el-select>
+                <div class="field-hint">
+                  建议聚焦 1~2 个高流动性主流币（如 ETHUSDT / BTCUSDT）。
+                  <el-button
+                    v-if="favoriteCanonicalSymbols.length"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="importSymbolsFromWatchlist"
+                  >
+                    从全局自选导入 ({{ favoriteCanonicalSymbols.length }})
+                  </el-button>
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="2. 唯一顶级主脑模型（4H+ 主波段规划）" prop="decisionLlmModelId">
                 <el-select
                   v-model="form.decisionLlmModelId"
-                  placeholder="请选择决策用大模型"
+                  placeholder="请选择顶级主计划大模型（如 Opus / Pro / R1）"
                   class="decision-llm-select"
                   clearable
                   filterable
                   :loading="loadingLlmModels"
+                  style="width: 100%"
                 >
                   <template v-if="llmModels.length === 0 && !loadingLlmModels" #empty>
                     <div class="empty-tip">
@@ -338,28 +147,857 @@
                     </div>
                   </el-option>
                 </el-select>
-                <p class="field-hint">
-                  从模型管理选择决策用大模型；规则模式下无需配置。
-                </p>
-              </el-form-item>
-            </el-col>
-            <el-col :xs="24" :md="10">
-              <el-form-item label="决策温度" prop="decisionLlmTemperature">
-                <el-slider
-                  v-model="form.decisionLlmTemperature"
-                  :min="0"
-                  :max="1"
-                  :step="0.1"
-                  show-input
-                  :show-input-controls="false"
-                />
-                <p class="field-hint">越低越稳定；回测默认会压到 0 以提高可复现性。</p>
+                <div class="field-hint">低频高质调用：仅在结构到期、破位或单笔平仓后唤醒，日均仅需 1~2 次。</div>
               </el-form-item>
             </el-col>
           </el-row>
-        </template>
 
-        <template v-if="form.decisionMode === 'rule'">
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="3. 初始本金" prop="initialCapital">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.initialCapital"
+                    :min="10"
+                    :max="100000000"
+                    :precision="2"
+                    :step="100"
+                    :controls="true"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">USDT</span>
+                </div>
+                <div class="field-hint">用于核算盈利进度、以损定仓与利润防火墙基准。</div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="3b. 目标盈利（防火墙锁盈锚）" prop="targetProfit.value">
+                <div class="target-profit-row">
+                  <el-radio-group v-model="form.targetProfit.type" class="target-profit-type">
+                    <el-radio-button value="percentage">本金百分比</el-radio-button>
+                    <el-radio-button value="fixed">固定金额</el-radio-button>
+                  </el-radio-group>
+
+                  <div class="input-with-unit">
+                    <el-input-number
+                      v-model="form.targetProfit.value"
+                      :min="0"
+                      :max="100000000"
+                      :precision="2"
+                      :step="1"
+                      :controls="true"
+                      controls-position="right"
+                    />
+                    <span class="input-unit">{{ form.targetProfit.type === 'percentage' ? '%' : 'USDT' }}</span>
+                  </div>
+                </div>
+                <div class="field-hint">达成 ≥80% 自动收口 0.5× 并禁开逆势 C 级单；达成 ≥100% 自动锁利冷静。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="4. 单笔基准风险（R_base）">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="baseRiskPerTradePct"
+                    :min="0.5"
+                    :max="15"
+                    :precision="2"
+                    :step="0.5"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+                <div class="field-hint">
+                  顺大势 A级 <b>{{ baseRiskPerTradePct.toFixed(2) }}%</b> ·
+                  区间 B级 <b>{{ (baseRiskPerTradePct * 0.75).toFixed(2) }}%</b> ·
+                  逆大势 C级 <b>{{ (baseRiskPerTradePct * 0.5).toFixed(2) }}%</b>（连损≥2笔再自动×0.5）
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="5. 最大杠杆上限" prop="maxLeverage">
+                <el-select
+                  v-model="form.maxLeverage"
+                  placeholder="选择最大杠杆"
+                  style="width: 100%"
+                  :disabled="form.tradingStyle === 'conservative'"
+                >
+                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive'" />
+                  <el-option :value="2" label="2x" />
+                  <el-option :value="3" label="3x" />
+                  <el-option :value="5" label="5x（推荐）" />
+                  <el-option :value="8" label="8x" />
+                  <el-option :value="10" label="10x" />
+                  <el-option :value="20" label="20x" />
+                  <el-option :value="50" label="50x" />
+                </el-select>
+                <div class="field-hint">顺势 A级可用至上限；区间 B级自动封顶 4x；逆势 C级自动封顶 3x。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="执行权限" style="margin-bottom: 0">
+                <el-radio-group v-model="traderExecutionMode" class="compact-radio-group">
+                  <el-radio-button value="shadow">影子演练</el-radio-button>
+                  <el-radio-button value="live">允许实盘</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">影子演练只模拟挂单，不发送真实交易所订单。</div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="紧急熔断开关（Kill Switch）" style="margin-bottom: 0">
+                <div class="kill-switch-row">
+                  <el-switch
+                    v-model="hardRiskKillSwitch"
+                    active-text="已熔断（禁止所有下单）"
+                    inactive-text="正常允许交易"
+                    active-color="#ff4d4d"
+                  />
+                  <span class="field-hint" style="margin-top: 0">热生效，开启后 RiskKernel 拦截全部新单。</span>
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+        </div>
+
+        <!-- 专家底层参数：极简模式下默认折叠收起，传统模式下直接展开 -->
+        <el-collapse
+          v-model="expertCollapseNames"
+          class="expert-collapse"
+          :class="{ 'expert-collapse--plain': !sniperMode }"
+        >
+          <el-collapse-item name="expert">
+            <template #title>
+              <div class="expert-collapse-title">
+                <span>专家底层参数与微调开关</span>
+                <el-tag size="small" type="info" effect="plain">
+                  {{ sniperMode ? '极简模式已内置最优默认值 · 一般无需展开' : '传统模式全量参数' }}
+                </el-tag>
+              </div>
+            </template>
+
+        <div class="config-section">
+          <div class="section-head-row">
+            <h4 class="section-title">辅助模型与交易偏好</h4>
+            <span class="section-badge">进阶配置</span>
+          </div>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="辅助执行小脑模型（仅非极简模式使用）" prop="executorLlmModelId">
+                <el-select
+                  v-model="form.executorLlmModelId"
+                  placeholder="留空则默认复用主计划模型"
+                  class="decision-llm-select"
+                  clearable
+                  filterable
+                  :loading="loadingLlmModels"
+                  style="width: 100%"
+                >
+                  <el-option
+                    v-for="model in llmModels"
+                    :key="model.id"
+                    :label="`${model.name} (${model.provider})`"
+                    :value="model.id"
+                  >
+                    <div class="model-option">
+                      <span class="model-option__name">{{ model.name }}</span>
+                      <el-tag size="small" :type="model.status === 'available' ? 'success' : 'info'">
+                        {{ model.provider }}
+                      </el-tag>
+                    </div>
+                  </el-option>
+                </el-select>
+                <div class="field-hint">
+                  极简狙击模式下已移除盘中二次终审与 AI 复盘，无需配置小脑模型。
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="人工锁定主计划证伪处置策略">
+                <el-radio-group v-model="manualLockBreachPolicy" size="small" class="compact-radio-group">
+                  <el-radio-button value="alert_and_pause">撤单暂停并告警（推荐）</el-radio-button>
+                  <el-radio-button value="auto_handover_planner">自动移交主脑接管</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">
+                  当人工导入/锁定的主计划被击穿战略证伪价时，优先自动撤单暂停等待人工指示，或夜间自动解锁移交主计划模型接管。
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="交易风格" prop="tradingStyle">
+                <el-radio-group v-model="form.tradingStyle" class="compact-radio-group">
+                  <el-radio-button value="conservative">稳健 (1x)</el-radio-button>
+                  <el-radio-button value="balanced">均衡</el-radio-button>
+                  <el-radio-button value="aggressive">激进 (≥2x)</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">{{ leveragePolicyHint }}</div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="主交易周期" prop="tradingCycle">
+                <el-radio-group v-model="form.tradingCycle" class="compact-radio-group">
+                  <el-radio-button value="short_term">短线（日内/数日）</el-radio-button>
+                  <el-radio-button value="medium_term">中线波段（数日~数周）</el-radio-button>
+                  <el-radio-button value="long_term">长线趋势（数周~数月）</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">做大波段或滚仓狙击建议选「中线波段」，减少震荡噪音开仓。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div class="config-section">
+          <div class="section-head-row">
+            <h4 class="section-title">附加风控边界</h4>
+            <span class="section-badge section-badge--danger">AI 不可突破</span>
+          </div>
+          <p class="section-kicker">由底层 RiskKernel 强制执行；默认值已针对小资金 4H+ 波段调优。</p>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="合约保证金模式" prop="marginMode">
+                <el-radio-group v-model="form.marginMode" class="compact-radio-group">
+                  <el-radio-button value="isolated">逐仓（推荐）</el-radio-button>
+                  <el-radio-button value="cross">全仓</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">逐仓隔离单币种风险，适合小资金实盘。</div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="允许方向" prop="positionDirection">
+                <el-radio-group v-model="form.positionDirection" class="compact-radio-group">
+                  <el-radio-button value="both">多空均可</el-radio-button>
+                  <el-radio-button value="long_only">仅做多</el-radio-button>
+                  <el-radio-button value="short_only">仅做空</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="总保证金占用上限" prop="maxPositionRatio">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.maxPositionRatio"
+                    :min="1"
+                    :max="100"
+                    :precision="1"
+                    :step="5"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+                <div class="field-hint">所有持仓占用保证金占账户权益上限（默认 60%）。</div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="账户最大回撤熔断">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="hardRiskMaxDrawdownPct"
+                    :min="1"
+                    :max="50"
+                    :precision="1"
+                    :step="1"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+                <div class="field-hint">回撤触达上限自动禁止新开仓（默认 8%）。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="单笔最大止损风险硬封顶（可选）">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="hardRiskMaxRiskPerTradePct"
+                    :min="0.1"
+                    :max="20"
+                    :precision="2"
+                    :step="0.5"
+                    placeholder="留空按三维基准风险"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+                <div class="field-hint">按止损距离反推仓位硬上限；留空时由三维公式直接控制单笔风险。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+        </div>
+
+        <!-- 复核节奏与执行纪律（低频高稳 + 确认后 Maker 回抽） -->
+        <div class="config-section">
+          <div class="section-header">
+            <span class="section-title">复核节奏与微观执行</span>
+            <el-tag size="small" type="success" effect="plain">长短拆分 · 在仓静守 · Maker 优先</el-tag>
+          </div>
+          <p class="section-desc">
+            本地零 Token 守望触价 → AI 终审 → 默认挂短效 Maker 回抽限价单（附带原子止损/止盈）；在仓期冻结常规重估，交由交易所 OCO 安静执行。
+          </p>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="14">
+              <el-form-item label="短期战术计划更新节奏">
+                <div class="tactical-schedule-box">
+                  <el-radio-group v-model="tacticalReviewMode" size="small" class="compact-radio-group">
+                    <el-radio-button value="fixed_times">每日固定时刻</el-radio-button>
+                    <el-radio-button value="interval">按固定间隔</el-radio-button>
+                  </el-radio-group>
+
+                  <div v-if="tacticalReviewMode === 'fixed_times'" class="fixed-times-editor">
+                    <div class="time-tags-row">
+                      <el-tag
+                        v-for="slot in tacticalReviewTimes"
+                        :key="slot"
+                        closable
+                        type="primary"
+                        effect="light"
+                        @close="removeTacticalReviewTime(slot)"
+                      >
+                        {{ slot }}
+                      </el-tag>
+                      <span v-if="!tacticalReviewTimes.length" class="field-hint" style="margin-top: 0">
+                        请至少添加一个时刻
+                      </span>
+                    </div>
+                    <div class="time-add-row">
+                      <el-time-select
+                        v-model="newReviewTimeSlot"
+                        start="00:00"
+                        step="00:05"
+                        end="23:55"
+                        placeholder="选择时刻"
+                        size="small"
+                        style="width: 120px"
+                      />
+                      <el-button size="small" type="primary" plain @click="addTacticalReviewTime">
+                        + 添加
+                      </el-button>
+                      <el-button
+                        size="small"
+                        text
+                        type="info"
+                        @click="applyTacticalTimePreset(['08:05', '20:05'])"
+                      >
+                        08:05/20:05（推荐）
+                      </el-button>
+                      <el-button
+                        size="small"
+                        text
+                        type="info"
+                        @click="applyTacticalTimePreset(['02:05', '08:05', '20:05'])"
+                      >
+                        02:05/08:05/20:05
+                      </el-button>
+                    </div>
+                    <div class="field-hint">
+                      按北京时间（UTC+8）对齐日线/12H 收盘后 5 分钟触发轻量战术重估（推荐每日 2 次：08:05 / 20:05）。
+                    </div>
+                  </div>
+
+                  <div v-else class="interval-editor">
+                    <div class="input-with-unit">
+                      <el-input-number
+                        v-model="tacticalReviewHours"
+                        :min="1"
+                        :max="168"
+                        :step="4"
+                        controls-position="right"
+                      />
+                      <span class="input-unit">小时</span>
+                    </div>
+                    <div class="field-hint">
+                      从上次更新起顺延 N 小时（建议 8–24 小时）。
+                    </div>
+                  </div>
+                </div>
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="10">
+              <el-form-item label="长期战略计划更新频率">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="strategicReviewDays"
+                    :min="1"
+                    :max="60"
+                    :step="1"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">天</span>
+                </div>
+                <div class="field-hint">
+                  建议 7–14 天（低频全量重估长期大结构、剧本树与证伪硬开关）。
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="终审通过后下单方式">
+                <el-radio-group v-model="postConfirmOrderStyle" class="compact-radio-group">
+                  <el-radio-button value="maker_pullback">短效 Maker 回抽限价（推荐）</el-radio-button>
+                  <el-radio-button value="market">立即市价吃单</el-radio-button>
+                </el-radio-group>
+                <div class="field-hint">
+                  Maker 回抽单在确认 K 线回撤位挂单，省 60% 手续费且防追高；超时未成交自动撤单。
+                </div>
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-form-item label="CIO 规划 LLM 超时上限">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="cioReplanTimeoutSeconds"
+                    :min="30"
+                    :max="300"
+                    :step="30"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">秒</span>
+                </div>
+                <div class="field-hint">
+                  开启深度思考（Thinking）模型撰写战略研报时建议设为 180–240 秒，避免提前超时回退空仓。
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row v-if="postConfirmOrderStyle === 'maker_pullback'" :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="Maker 回抽限价有效期">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="postConfirmLimitExpireMinutes"
+                    :min="5"
+                    :max="240"
+                    :step="15"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">分钟</span>
+                </div>
+                <div class="field-hint">默认 45 分钟（约 3 根 15m K 线），超时自动撤单不留僵尸单。</div>
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-form-item label="严格只做 Maker（Post-Only）">
+                <el-switch
+                  v-model="usePostOnlyForPullback"
+                  active-text="开启（只付 Maker 费）"
+                  inactive-text="普通限价"
+                />
+                <div class="field-hint">使用 OKX 原生 post_only 挂单，杜绝穿价吃单付 Taker 费。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="在仓静守冻结常规战术重估">
+                <el-switch
+                  v-model="freezeTacticalReplanInPosition"
+                  active-text="开启（推荐）"
+                  inactive-text="关闭"
+                />
+                <div class="field-hint">
+                  所有标的均已持仓且挂好交易所保护单时，跳过定时战术重估，杜绝在仓高频刷版内耗。
+                </div>
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-form-item label="TP1 前持仓哨兵需 1H/4H 收盘确认">
+                <el-switch
+                  v-model="requireCandleCloseForPositionGuard"
+                  active-text="开启（推荐）"
+                  inactive-text="关闭"
+                />
+                <div class="field-hint">
+                  禁止盘中单根毛刺恐慌市价割肉，必须经 1H/4H 实体收盘击穿确认，否则一律尊重交易所硬止损。
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="7×24h 突发异常波动紧急唤醒">
+                <el-switch
+                  v-model="enableVolatilityShockWakeup"
+                  active-text="开启（推荐）"
+                  inactive-text="关闭"
+                />
+                <div class="field-hint">
+                  0 Token 本地监控突发大涨大跌；空仓时立刻打破每日 2 次定时静默唤醒 CIO，在仓时仅极端黑天鹅（1.5×阈值）才打破静守。
+                </div>
+              </el-form-item>
+            </el-col>
+            <el-col v-if="enableVolatilityShockWakeup" :xs="24" :md="12">
+              <el-form-item label="异常波动触发阈值（ATR 倍数 / 涨跌幅 / 冷却）">
+                <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                  <div class="input-with-unit" style="flex: 1; min-width: 110px;">
+                    <el-input-number
+                      v-model="volatilityShockAtrMultiplier"
+                      :min="1.5"
+                      :max="10"
+                      :step="0.2"
+                      :precision="1"
+                      controls-position="right"
+                    />
+                    <span class="input-unit">×ATR</span>
+                  </div>
+                  <div class="input-with-unit" style="flex: 1; min-width: 110px;">
+                    <el-input-number
+                      v-model="volatilityShockMinMovePct"
+                      :min="0.8"
+                      :max="25"
+                      :step="0.5"
+                      :precision="1"
+                      controls-position="right"
+                    />
+                    <span class="input-unit">%</span>
+                  </div>
+                  <div class="input-with-unit" style="flex: 1; min-width: 115px;">
+                    <el-input-number
+                      v-model="volatilityShockCooldownMinutes"
+                      :min="10"
+                      :max="720"
+                      :step="15"
+                      controls-position="right"
+                    />
+                    <span class="input-unit">分冷却</span>
+                  </div>
+                </div>
+                <div class="field-hint">默认 2.8×ATR / 3.0% / 60 分钟冷却，兼顾突发响应与防连环刷屏。</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+        </div>
+
+        <!-- 消息面与备注（精简可选） -->
+        <div class="config-section">
+          <div class="section-head-row">
+            <h4 class="section-title">消息面与宏观联动</h4>
+            <button
+              type="button"
+              class="config-link"
+              @click="emit('navigate', '/news-intelligence')"
+            >
+              去「消息面分析」管理采集任务 →
+            </button>
+          </div>
+          <p class="section-kicker">
+            交易主链路零外网新闻抓取：直接异步读取「消息面分析」已落库快讯与宏观日历缓存。
+          </p>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="消费消息面分析资讯">
+                <el-switch
+                  v-model="enableWebNewsForPlaybook"
+                  active-text="开启（异步读库）"
+                  inactive-text="关闭"
+                />
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-form-item label="高危宏观数据公布后自动重估">
+                <el-switch
+                  v-model="enableMacroCalendarGuard"
+                  active-text="开启"
+                  inactive-text="关闭"
+                />
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row v-if="enableWebNewsForPlaybook || form.useNewsAnalysis" :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="指定消息面采集任务（留空自动汇总全部运行中任务）" prop="newsIntelligenceAgentId">
+                <el-select
+                  v-model="form.newsIntelligenceAgentId"
+                  placeholder="自动汇总全部「消息面分析」运行中任务"
+                  filterable
+                  clearable
+                  :loading="loadingNewsAgents"
+                  style="width: 100%"
+                >
+                  <template v-if="newsAgents.length === 0 && !loadingNewsAgents" #empty>
+                    <div class="analysis-empty">
+                      <span>暂无任务</span>
+                      <a class="analysis-empty__link" href="#" @click.prevent="emit('navigate', '/news-intelligence')">去创建</a>
+                    </div>
+                  </template>
+                  <el-option
+                    v-for="a in newsAgents"
+                    :key="a.id"
+                    :label="a.name + (a.remark ? ` — ${a.remark}` : '')"
+                    :value="a.id"
+                  />
+                </el-select>
+              </el-form-item>
+            </el-col>
+            <el-col :xs="24" :md="12">
+              <el-form-item label="新资讯入库即时唤醒">
+                <el-checkbox v-model="form.useNewsAnalysis">
+                  有新资讯落库时立即触发一次战术重估
+                </el-checkbox>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-form-item label="策略备注" prop="remark" style="margin-bottom: 0">
+            <el-input
+              v-model="form.remark"
+              type="textarea"
+              :rows="2"
+              placeholder="选填，记录该 Agent 的定位或注意事项（实时干预请直接在作战室下达「投委会指令」）"
+              maxlength="500"
+              show-word-limit
+            />
+          </el-form-item>
+        </div>
+          </el-collapse-item>
+        </el-collapse>
+      </template>
+
+      <!-- ==================== 模式 B：规则策略（确定性量化规则专属配置） ==================== -->
+      <template v-else>
+        <div class="config-section">
+          <h4 class="section-title">基础与仓位配置</h4>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="交易对" prop="symbols">
+                <el-select
+                  v-model="form.symbols"
+                  multiple
+                  filterable
+                  allow-create
+                  default-first-option
+                  placeholder="请至少选择一个交易对（如 BTCUSDT）"
+                  style="width: 100%"
+                >
+                  <el-option-group
+                    v-for="group in symbolGroups"
+                    :key="group.label"
+                    :label="group.label"
+                  >
+                    <el-option
+                      v-for="opt in group.options"
+                      :key="opt.value"
+                      :label="opt.label"
+                      :value="opt.value"
+                    />
+                  </el-option-group>
+                </el-select>
+                <div v-if="favoriteCanonicalSymbols.length" class="field-hint">
+                  <el-button link type="primary" size="small" @click="importSymbolsFromWatchlist">
+                    从全局自选一键导入 ({{ favoriteCanonicalSymbols.length }})
+                  </el-button>
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="交易风格" prop="tradingStyle">
+                <el-radio-group v-model="form.tradingStyle" class="style-radio-group">
+                  <el-radio-button value="conservative">
+                    <div class="style-option">
+                      <span class="style-name">稳定</span>
+                      <span class="style-desc">低风险，仅允许 1x</span>
+                    </div>
+                  </el-radio-button>
+                  <el-radio-button value="balanced">
+                    <div class="style-option">
+                      <span class="style-name">均衡</span>
+                      <span class="style-desc">杠杆可用可不用</span>
+                    </div>
+                  </el-radio-button>
+                  <el-radio-button value="aggressive">
+                    <div class="style-option">
+                      <span class="style-name">激进</span>
+                      <span class="style-desc">每笔至少使用 2x</span>
+                    </div>
+                  </el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="初始本金" prop="initialCapital">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.initialCapital"
+                    :min="10"
+                    :max="100000000"
+                    :precision="2"
+                    :step="100"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">USDT</span>
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="最大杠杆倍数" prop="maxLeverage">
+                <el-select
+                  v-model="form.maxLeverage"
+                  placeholder="选择最大杠杆"
+                  style="width: 100%"
+                  :disabled="form.tradingStyle === 'conservative'"
+                >
+                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive'" />
+                  <el-option :value="2" label="2x" />
+                  <el-option :value="3" label="3x" />
+                  <el-option :value="5" label="5x" />
+                  <el-option :value="10" label="10x" />
+                  <el-option :value="20" label="20x" />
+                  <el-option :value="50" label="50x" />
+                </el-select>
+                <div class="field-hint">{{ leveragePolicyHint }}</div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="最小单次交易金额" prop="minOrderAmount">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.minOrderAmount"
+                    :min="1"
+                    :max="100000000"
+                    :precision="2"
+                    :step="10"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">USDT</span>
+                </div>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="最大保证金占用" prop="maxPositionRatio">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.maxPositionRatio"
+                    :min="1"
+                    :max="100"
+                    :precision="1"
+                    :step="5"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="默认减仓比例" prop="reducePositionRatio">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="form.reducePositionRatio"
+                    :min="1"
+                    :max="100"
+                    :precision="1"
+                    :step="5"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="12">
+              <el-form-item label="合约保证金模式" prop="marginMode">
+                <el-radio-group v-model="form.marginMode" class="compact-radio-group">
+                  <el-radio-button value="isolated">逐仓（推荐）</el-radio-button>
+                  <el-radio-button value="cross">全仓</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+            </el-col>
+
+            <el-col :xs="24" :md="12">
+              <el-form-item label="持仓方向" prop="positionDirection">
+                <el-radio-group v-model="form.positionDirection" class="compact-radio-group">
+                  <el-radio-button value="both">多空均可</el-radio-button>
+                  <el-radio-button value="long_only">仅做多</el-radio-button>
+                  <el-radio-button value="short_only">仅做空</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+            </el-col>
+          </el-row>
+
+          <el-row :gutter="24">
+            <el-col :xs="24" :md="24">
+              <el-form-item label="紧急熔断开关（Kill Switch）" style="margin-bottom: 0">
+                <div class="kill-switch-row">
+                  <el-switch
+                    v-model="hardRiskKillSwitch"
+                    active-text="已熔断（禁止所有下单）"
+                    inactive-text="正常允许交易"
+                    active-color="#ff4d4d"
+                  />
+                </div>
+              </el-form-item>
+            </el-col>
+          </el-row>
+        </div>
+
+        <div class="config-section">
+          <h4 class="section-title">市场策略与指标规则</h4>
+
+          <el-form-item label="市场模式" prop="marketMode">
+            <el-radio-group v-model="form.marketMode" class="style-radio-group">
+              <el-radio-button value="auto">
+                <div class="style-option">
+                  <span class="style-name">自动识别</span>
+                  <span class="style-desc">在趋势与震荡之间切换</span>
+                </div>
+              </el-radio-button>
+              <el-radio-button value="trend_only">
+                <div class="style-option">
+                  <span class="style-name">仅趋势</span>
+                  <span class="style-desc">只做顺势跟随</span>
+                </div>
+              </el-radio-button>
+              <el-radio-button value="range_only">
+                <div class="style-option">
+                  <span class="style-name">仅震荡</span>
+                  <span class="style-desc">只做区间回归</span>
+                </div>
+              </el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+
           <el-form-item label="规则预设">
             <el-select
               v-model="rulePreset"
@@ -400,176 +1038,19 @@
             </el-checkbox-group>
             <p v-if="rulePreset !== 'custom'" class="field-hint">切换为「自定义」预设后可单独勾选规则。</p>
           </el-form-item>
-        </template>
-      </div>
 
-      <div class="config-section analysis-section">
-        <header class="analysis-section__head">
-          <h4 class="section-title analysis-section__title">决策分析来源</h4>
-          <p class="analysis-section__kicker">
-            <template v-if="form.decisionMode === 'rule'">
-              规则模式主要使用 K 线指标，以下库表注入为可选项；若仅需指标规则可保持关闭。
-            </template>
-            <template v-else>
-              勾选后由服务层从库中读取数据写入决策上下文；回测按当前 K 线时间对齐历史记录。LLM 模式请在上方配置决策模型。
-            </template>
-          </p>
-        </header>
-
-        <el-row :gutter="20" class="analysis-panels-row">
-          <el-col :xs="24" :lg="12">
-            <div
-              class="analysis-panel"
-              :class="{ 'analysis-panel--on': form.useNewsAnalysis }"
-            >
-              <div class="analysis-panel__header">
-                <el-checkbox v-model="form.useNewsAnalysis" class="analysis-panel__checkbox">
-                  消息面
-                </el-checkbox>
-                <span class="analysis-panel__tag">资讯时间轴</span>
-              </div>
-
-              <div v-show="form.useNewsAnalysis" class="analysis-panel__body">
-                <el-form-item
-                  label="采集任务"
-                  prop="newsIntelligenceAgentId"
-                  class="analysis-field"
-                >
-                  <el-select
-                    v-model="form.newsIntelligenceAgentId"
-                    placeholder="选择消息面采集 Agent"
-                    class="analysis-panel__control"
-                    filterable
-                    clearable
-                    :loading="loadingNewsAgents"
-                  >
-                    <template v-if="newsAgents.length === 0 && !loadingNewsAgents" #empty>
-                      <div class="analysis-empty">
-                        <span>暂无任务</span>
-                        <a class="analysis-empty__link" href="#" @click.prevent="emit('navigate', '/news-intelligence')">去创建</a>
-                      </div>
-                    </template>
-                    <el-option
-                      v-for="a in newsAgents"
-                      :key="a.id"
-                      :label="a.name + (a.remark ? ` — ${a.remark}` : '')"
-                      :value="a.id"
-                    />
-                  </el-select>
-                </el-form-item>
-
-                <el-form-item
-                  label="单次最多引用条数"
-                  prop="newsContextMaxItems"
-                  class="analysis-field"
-                >
-                  <div class="analysis-num-row">
-                    <el-input-number
-                      v-model="form.newsContextMaxItems"
-                      class="analysis-input-num"
-                      :min="1"
-                      :max="50"
-                      :step="1"
-                      controls-position="right"
-                    />
-                    <span class="analysis-num-suffix">条</span>
-                  </div>
-                  <p class="analysis-hint">
-                    按资讯排序时间倒序，且不超过当前决策时刻；范围 1～50。
-                  </p>
-                </el-form-item>
-              </div>
-
-              <p v-show="!form.useNewsAnalysis" class="analysis-panel__placeholder">
-                关闭时不读取资讯库
-              </p>
-            </div>
-          </el-col>
-
-          <el-col :xs="24" :lg="12">
-            <div
-              class="analysis-panel"
-              :class="{ 'analysis-panel--on': form.useTechnicalAnalysis }"
-            >
-              <div class="analysis-panel__header">
-                <el-checkbox v-model="form.useTechnicalAnalysis" class="analysis-panel__checkbox">
-                  技术面
-                </el-checkbox>
-                <span class="analysis-panel__tag">分析记录</span>
-              </div>
-
-              <div v-show="form.useTechnicalAnalysis" class="analysis-panel__body">
-                <el-form-item
-                  label="执行周期"
-                  prop="technicalAnalysisTimeframe"
-                  class="analysis-field"
-                >
-                  <el-select
-                    v-model="form.technicalAnalysisTimeframe"
-                    placeholder="默认 15m"
-                    class="analysis-panel__control"
-                    clearable
-                  >
-                    <el-option
-                      v-for="tf in technicalTimeframeOptions"
-                      :key="tf.value"
-                      :label="tf.label"
-                      :value="tf.value"
-                    />
-                  </el-select>
-                  <p class="analysis-hint">
-                    决定短线执行节奏。当前技术面 LLM（含多周期并行生成）已暂停：决策仅使用 K 线指标结构化事实 + 决策 Agent。
-                  </p>
-                </el-form-item>
-
-                <el-form-item
-                  label="高周期背景"
-                  prop="technicalAnalysisContextTimeframes"
-                  class="analysis-field"
-                >
-                  <el-select
-                    v-model="form.technicalAnalysisContextTimeframes"
-                    multiple
-                    collapse-tags
-                    collapse-tags-tooltip
-                    :placeholder="`默认自动补 ${defaultBackgroundSummary}`"
-                    class="analysis-panel__control"
-                    clearable
-                    disabled
-                  >
-                    <el-option
-                      v-for="tf in filteredBackgroundTimeframeOptions"
-                      :key="tf.value"
-                      :label="tf.label"
-                      :value="tf.value"
-                    />
-                  </el-select>
-                  <p class="analysis-hint">
-                    多周期技术面 LLM 已暂停，此项暂不可用；恢复后将按各自周期独立缓存与过期。
-                  </p>
-                </el-form-item>
-              </div>
-
-              <p v-show="!form.useTechnicalAnalysis" class="analysis-panel__placeholder">
-                关闭时不读取技术面；开启后由决策 Agent 使用 K 线指标结构化事实（技术面 LLM 已暂停）
-              </p>
-            </div>
-          </el-col>
-        </el-row>
-      </div>
-
-      <div class="config-section">
-        <el-form-item label="策略备注" prop="remark">
-          <el-input
-            v-model="form.remark"
-            type="textarea"
-            :rows="2"
-            placeholder="选填，策略说明或注意事项"
-            maxlength="500"
-            show-word-limit
-          />
-        </el-form-item>
-      </div>
+          <el-form-item label="策略备注" prop="remark" style="margin-bottom: 0">
+            <el-input
+              v-model="form.remark"
+              type="textarea"
+              :rows="2"
+              placeholder="选填，策略说明或注意事项"
+              maxlength="500"
+              show-word-limit
+            />
+          </el-form-item>
+        </div>
+      </template>
     </el-form>
   </div>
 </template>
@@ -578,7 +1059,7 @@
 /*
 import { ref, reactive, watch } from 'vue'
 import type { FormInstance, FormRules } from 'element-plus'
-import type { StrategyConfig, TradingStyle, TechnicalAnalysisTimeframe } from '@/api/agents'
+import type { StrategyConfig, TradingStyle } from '@/api/agents'
 
 const props = defineProps<{
   modelValue?: StrategyConfig | null
@@ -600,7 +1081,6 @@ const defaultConfig: StrategyConfig = {
   tradingStyle: 'balanced',
   symbols: ['BTCUSDT', 'ETHUSDT'],
   minOrderAmount: 10,
-  maxOrderAmount: 1000,
   priceDeviationUpper: 1,
   priceDeviationLower: 1,
   maxDailyTrades: 50,
@@ -658,14 +1138,16 @@ defineExpose({ validate, getConfig, resetConfig })
 */
 
 import { computed, ref, reactive, watch, onMounted, nextTick } from 'vue'
-import type { FormInstance, FormRules } from 'element-plus'
-import type { StrategyConfig, TradingStyle, TechnicalAnalysisTimeframe } from '@/api/agents'
+import { ElMessage, type FormInstance, type FormRules } from 'element-plus'
+import type { StrategyConfig, TradingStyle } from '@/api/agents'
 import {
   RULE_CATALOG,
   RULE_PRESETS,
   DEFAULT_ENABLED_RULES,
   resolveEnabledRules,
 } from '@/constants/ruleDecision'
+import { STRATEGY_SYMBOL_GROUPS } from '@/constants/symbols'
+import { marketApi, type FavoriteSymbolItem } from '@/api/market'
 import {
   newsIntelligenceApi,
   type NewsIntelligenceAgentListItem,
@@ -687,46 +1169,52 @@ const loadingNewsAgents = ref(false)
 const loadingLlmModels = ref(false)
 const llmModels = ref<ModelItem[]>([])
 
-const technicalTimeframeOptions = [
-  { value: '1m', label: '1m' },
-  { value: '5m', label: '5m' },
-  { value: '15m', label: '15m' },
-  { value: '30m', label: '30m' },
-  { value: '1h', label: '1h' },
-  { value: '2h', label: '2h' },
-  { value: '4h', label: '4h' },
-  { value: '6h', label: '6h' },
-  { value: '12h', label: '12h' },
-  { value: '1d', label: '1d' },
-  { value: '1w', label: '1w' },
-] as Array<{ value: TechnicalAnalysisTimeframe; label: string }>
-
-function defaultBackgroundTimeframes(executionTf: TechnicalAnalysisTimeframe): TechnicalAnalysisTimeframe[] {
-  if (['1m', '5m', '15m'].includes(executionTf)) return ['1h', '4h', '1d']
-  if (['30m', '1h', '2h'].includes(executionTf)) return ['4h', '1d']
-  if (['4h', '6h', '12h'].includes(executionTf)) return ['1d', '1w']
-  if (executionTf === '1d') return ['1w']
-  return []
-}
-
-const effectiveExecutionTimeframe = computed<TechnicalAnalysisTimeframe>(
-  () => form.technicalAnalysisTimeframe || '15m'
+// 授权交易对：全局自选优先 + 加密货币 + 美股 USDT 永续（如 AAPLUSDT -> AAPL-USDT-SWAP）
+const watchlistFavorites = ref<FavoriteSymbolItem[]>([])
+const favoriteCanonicalSymbols = computed(() =>
+  Array.from(
+    new Set(
+      watchlistFavorites.value
+        .map((item) => (item.canonicalSymbol || item.symbol.replace(/-SWAP$/i, '').replace(/[-/]/g, '')).toUpperCase())
+        .filter(Boolean),
+    ),
+  ),
 )
-
-const filteredBackgroundTimeframeOptions = computed(() =>
-  technicalTimeframeOptions.filter((item) => item.value !== effectiveExecutionTimeframe.value)
-)
-
-const defaultBackgroundSummary = computed(() => {
-  const items = defaultBackgroundTimeframes(effectiveExecutionTimeframe.value)
-  return items.length ? items.join(' / ') : '无额外高周期'
+const symbolGroups = computed(() => {
+  const groups = [...STRATEGY_SYMBOL_GROUPS]
+  if (watchlistFavorites.value.length > 0) {
+    const seen = new Set<string>()
+    const favOptions: Array<{ value: string; label: string }> = []
+    for (const item of watchlistFavorites.value) {
+      const canonical = (item.canonicalSymbol || item.symbol.replace(/-SWAP$/i, '').replace(/[-/]/g, '')).toUpperCase()
+      if (!canonical || seen.has(canonical)) continue
+      seen.add(canonical)
+      favOptions.push({
+        value: canonical,
+        label: item.name && item.name !== canonical ? `${canonical} · ${item.name}（自选）` : `${canonical}（自选）`,
+      })
+    }
+    if (favOptions.length > 0) {
+      groups.unshift({ label: '我的全局自选', options: favOptions })
+    }
+  }
+  return groups
 })
 
-const commonSymbols = [
-  'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
-  'ADAUSDT', 'DOGEUSDT', 'AVAXUSDT', 'DOTUSDT', 'LINKUSDT',
-  'MATICUSDT', 'LTCUSDT', 'ATOMUSDT', 'UNIUSDT', 'APTUSDT'
-]
+async function loadWatchlistFavorites() {
+  try {
+    const res = await marketApi.getFavorites()
+    watchlistFavorites.value = res.list || []
+  } catch {
+    watchlistFavorites.value = []
+  }
+}
+
+function importSymbolsFromWatchlist() {
+  if (!favoriteCanonicalSymbols.value.length) return
+  const merged = Array.from(new Set([...(form.symbols || []), ...favoriteCanonicalSymbols.value]))
+  form.symbols = merged
+}
 
 const stylePresets: Record<TradingStyle, { rangeLong: number; rangeShort: number; tolerance: number; takeProfitMode: NonNullable<StrategyConfig['rangeTakeProfitMode']> }> = {
   conservative: { rangeLong: 32, rangeShort: 68, tolerance: 0.003, takeProfitMode: 'mid_band' },
@@ -737,7 +1225,9 @@ const stylePresets: Record<TradingStyle, { rangeLong: number; rangeShort: number
 function applyStylePreset(style: TradingStyle) {
   const preset = stylePresets[style]
   if (!preset) return
-  form.tradingCycle = 'short_term'
+  if (!form.tradingCycle) {
+    form.tradingCycle = 'medium_term'
+  }
   form.rangeRsiLongThreshold = preset.rangeLong
   form.rangeRsiShortThreshold = preset.rangeShort
   form.rangeEntryBandTolerance = preset.tolerance
@@ -776,13 +1266,32 @@ function normalizeStrategyConfig(raw: StrategyConfig): StrategyConfig {
     config.maxPositionRatio = styleDefaults[config.tradingStyle || 'balanced']
   }
   if (config.reducePositionRatio == null) config.reducePositionRatio = 50
+  // 清理已废弃字段；保留用户显式配置的单笔最大止损风险上限 maxRiskPerTradePct
+  delete config.maxOrderAmount
+  if (config.hardRiskPolicy && typeof config.hardRiskPolicy === 'object') {
+    const cleanedPolicy = { ...config.hardRiskPolicy }
+    if (
+      cleanedPolicy.maxRiskPerTradePct == null ||
+      Number(cleanedPolicy.maxRiskPerTradePct) <= 0
+    ) {
+      delete cleanedPolicy.maxRiskPerTradePct
+    }
+    delete cleanedPolicy.maxPortfolioRiskPct
+    delete cleanedPolicy.maxOrderNotionalUSDT
+    delete cleanedPolicy.maxOrderMarginUSDT
+    config.hardRiskPolicy = cleanedPolicy
+  }
   if (config.decisionMode === 'rule') {
     delete config.decisionLlmModelId
+    delete config.executorLlmModelId
     delete config.decisionLlmTemperature
   } else if (config.decisionLlmTemperature == null) {
     config.decisionLlmTemperature = 0.3
   }
-  if (!config.useNewsAnalysis) {
+  const wantsNewsAgent = Boolean(
+    config.useNewsAnalysis || (config.decisionMode === 'trader' && config.traderConfig?.enableWebNewsForPlaybook !== false)
+  )
+  if (!wantsNewsAgent) {
     delete config.newsIntelligenceAgentId
     delete config.newsContextMaxItems
   }
@@ -831,13 +1340,18 @@ const defaultConfig: StrategyConfig = {
   symbols: ['BTCUSDT', 'ETHUSDT'],
   initialCapital: 1000,
   targetProfit: { type: 'percentage', value: 10 },
-  tradingCycle: 'short_term',
+  tradingCycle: 'medium_term',
   minOrderAmount: 10,
-  maxOrderAmount: 1000,
-  maxPositionRatio: 30,
+  maxPositionRatio: 60,
   reducePositionRatio: 50,
   maxLeverage: 5,
+  marginMode: 'isolated',
   positionDirection: 'both',
+  hardRiskPolicy: {
+    maxDrawdownPct: 8,
+    requireProtectiveStop: true,
+    killSwitch: false,
+  },
   marketMode: 'auto',
   rangeRsiLongThreshold: 35,
   rangeRsiShortThreshold: 65,
@@ -856,7 +1370,40 @@ const defaultConfig: StrategyConfig = {
     maxToolCallsPerTurn: 6,
     maxOrderRevisionsPerTurn: 2,
     turnTimeoutSeconds: 60,
+    cioReplanTimeoutSeconds: 210,
     defaultReviewIntervalMinutes: 15,
+    enableWakeupGate: true,
+    wakeupMinAtrRatio: 0.4,
+    wakeupMinPriceChangePct: 0.5,
+    wakeupHeartbeatMinutes: 120,
+    defaultOhlcvLimit: 30,
+    usePlaybook: true,
+    tacticalReviewMode: 'fixed_times',
+    tacticalReviewHours: 12,
+    tacticalReviewTimes: ['08:05', '20:05'],
+    tacticalReviewTimezoneOffsetHours: 8,
+    strategicReviewDays: 7,
+    enableWebNewsForPlaybook: true,
+    enableMacroCalendarGuard: true,
+    macroPreEventReviewMinutes: 30,
+    macroPostEventReplanMinutes: 15,
+    entryExecutionStyle: 'watcher_confirm',
+    postConfirmOrderStyle: 'maker_pullback',
+    postConfirmPullbackRatio: 0.4,
+    postConfirmLimitExpireMinutes: 45,
+    usePostOnlyForPullback: true,
+    freezeTacticalReplanInPosition: true,
+    requireCandleCloseForPositionGuard: true,
+    enableChartVision: false,
+    autoLearnLessons: false,
+    preFillAlertDistancePct: 0.6,
+    preFillReviewCooldownMinutes: 20,
+    watcherPollSeconds: 60,
+    defaultTp1CloseRatio: 0.5,
+    moveSlToBreakevenOnTp1: true,
+    maxLessons: 20,
+    sniperMode: true,
+    baseRiskPerTradePct: 2.0,
   },
   decisionLlmModelId: undefined,
   decisionLlmTemperature: 0.3,
@@ -887,6 +1434,17 @@ function applyLeveragePolicy(style: TradingStyle) {
   }
 }
 
+function selectDecisionMode(mode: 'trader' | 'rule') {
+  form.decisionMode = mode
+  if (mode === 'trader') {
+    // CIO 模式下取消旧“交易风格”的硬杠杆限制，交由 CIO 在 1x ~ maxLeverage 内自主决策
+    form.tradingStyle = 'balanced'
+    updateTraderConfigField('usePlaybook', true)
+  } else {
+    form.decisionLlmModelId = undefined
+  }
+}
+
 const traderExecutionMode = computed<'shadow' | 'live'>({
   get: () => form.traderConfig?.executionMode ?? 'shadow',
   set: (value) => {
@@ -894,6 +1452,188 @@ const traderExecutionMode = computed<'shadow' | 'live'>({
       ...(form.traderConfig || { executionMode: 'shadow' }),
       executionMode: value,
     }
+  },
+})
+
+const manualLockBreachPolicy = computed<'alert_and_pause' | 'auto_handover_planner'>({
+  get: () => (form.traderConfig?.manualLockBreachPolicy === 'auto_handover_planner' ? 'auto_handover_planner' : 'alert_and_pause'),
+  set: (value) => {
+    updateTraderConfigField('manualLockBreachPolicy', value)
+  },
+})
+
+const expertCollapseNames = ref<string[]>([])
+
+const sniperMode = computed<boolean>({
+  get: () => form.traderConfig?.sniperMode ?? true,
+  set: (value) => {
+    updateTraderConfigField('sniperMode', value)
+    if (!value && !expertCollapseNames.value.includes('expert')) {
+      expertCollapseNames.value = ['expert']
+    }
+  },
+})
+
+const baseRiskPerTradePct = computed<number>({
+  get: () => Number(form.traderConfig?.baseRiskPerTradePct ?? 2.0),
+  set: (value) =>
+    updateTraderConfigField('baseRiskPerTradePct', Math.min(15, Math.max(0.25, Number(value || 2.0)))),
+})
+
+function updateTraderConfigField<K extends keyof NonNullable<StrategyConfig['traderConfig']>>(
+  key: K,
+  value: NonNullable<StrategyConfig['traderConfig']>[K]
+) {
+  form.traderConfig = {
+    ...(form.traderConfig || { executionMode: 'shadow' }),
+    [key]: value,
+  }
+}
+
+const newReviewTimeSlot = ref('08:05')
+
+const tacticalReviewMode = computed<'interval' | 'fixed_times'>({
+  get: () => (form.traderConfig?.tacticalReviewMode === 'fixed_times' ? 'fixed_times' : 'interval'),
+  set: (value) => {
+    updateTraderConfigField('tacticalReviewMode', value)
+    if (value === 'fixed_times') {
+      if (!form.traderConfig?.tacticalReviewTimes?.length) {
+        updateTraderConfigField('tacticalReviewTimes', ['08:05', '20:05'])
+      }
+      if (form.traderConfig?.tacticalReviewTimezoneOffsetHours == null) {
+        updateTraderConfigField('tacticalReviewTimezoneOffsetHours', 8)
+      }
+    }
+  },
+})
+
+const tacticalReviewTimes = computed<string[]>(() => {
+  const raw = form.traderConfig?.tacticalReviewTimes
+  if (Array.isArray(raw) && raw.length) {
+    return [...raw].sort()
+  }
+  return ['08:05', '20:05']
+})
+
+function addTacticalReviewTime() {
+  const slot = (newReviewTimeSlot.value || '').trim()
+  if (!/^\d{2}:\d{2}$/.test(slot)) return
+  const next = Array.from(new Set([...tacticalReviewTimes.value, slot])).sort()
+  updateTraderConfigField('tacticalReviewTimes', next.slice(0, 12))
+}
+
+function removeTacticalReviewTime(slot: string) {
+  const next = tacticalReviewTimes.value.filter((t) => t !== slot)
+  if (!next.length) {
+    ElMessage.warning('至少保留一个每日复核时刻')
+    return
+  }
+  updateTraderConfigField('tacticalReviewTimes', next)
+}
+
+function applyTacticalTimePreset(slots: string[]) {
+  updateTraderConfigField('tacticalReviewTimes', [...slots].sort())
+}
+
+const tacticalReviewHours = computed<number>({
+  get: () => Number(form.traderConfig?.tacticalReviewHours ?? 12),
+  set: (value) => updateTraderConfigField('tacticalReviewHours', Number(value || 12)),
+})
+
+const strategicReviewDays = computed<number>({
+  get: () => Number(form.traderConfig?.strategicReviewDays ?? 7),
+  set: (value) => updateTraderConfigField('strategicReviewDays', Number(value || 7)),
+})
+
+const cioReplanTimeoutSeconds = computed<number>({
+  get: () => Number(form.traderConfig?.cioReplanTimeoutSeconds ?? 210),
+  set: (value) => updateTraderConfigField('cioReplanTimeoutSeconds', Math.min(300, Math.max(30, Number(value || 210)))),
+})
+
+const postConfirmOrderStyle = computed<'market' | 'maker_pullback'>({
+  get: () => (form.traderConfig?.postConfirmOrderStyle === 'market' ? 'market' : 'maker_pullback'),
+  set: (value) => updateTraderConfigField('postConfirmOrderStyle', value),
+})
+
+const postConfirmLimitExpireMinutes = computed<number>({
+  get: () => Number(form.traderConfig?.postConfirmLimitExpireMinutes ?? 45),
+  set: (value) => updateTraderConfigField('postConfirmLimitExpireMinutes', Math.min(240, Math.max(5, Number(value || 45)))),
+})
+
+const usePostOnlyForPullback = computed<boolean>({
+  get: () => form.traderConfig?.usePostOnlyForPullback ?? true,
+  set: (value) => updateTraderConfigField('usePostOnlyForPullback', value),
+})
+
+const freezeTacticalReplanInPosition = computed<boolean>({
+  get: () => form.traderConfig?.freezeTacticalReplanInPosition ?? true,
+  set: (value) => updateTraderConfigField('freezeTacticalReplanInPosition', value),
+})
+
+const requireCandleCloseForPositionGuard = computed<boolean>({
+  get: () => form.traderConfig?.requireCandleCloseForPositionGuard ?? true,
+  set: (value) => updateTraderConfigField('requireCandleCloseForPositionGuard', value),
+})
+
+const enableVolatilityShockWakeup = computed<boolean>({
+  get: () => form.traderConfig?.enableVolatilityShockWakeup ?? true,
+  set: (value) => updateTraderConfigField('enableVolatilityShockWakeup', value),
+})
+
+const volatilityShockAtrMultiplier = computed<number>({
+  get: () => Number(form.traderConfig?.volatilityShockAtrMultiplier ?? 2.8),
+  set: (value) => updateTraderConfigField('volatilityShockAtrMultiplier', Math.min(10, Math.max(1.5, Number(value || 2.8)))),
+})
+
+const volatilityShockMinMovePct = computed<number>({
+  get: () => Number(form.traderConfig?.volatilityShockMinMovePct ?? 3.0),
+  set: (value) => updateTraderConfigField('volatilityShockMinMovePct', Math.min(25, Math.max(0.8, Number(value || 3.0)))),
+})
+
+const volatilityShockCooldownMinutes = computed<number>({
+  get: () => Number(form.traderConfig?.volatilityShockCooldownMinutes ?? 60),
+  set: (value) => updateTraderConfigField('volatilityShockCooldownMinutes', Math.min(720, Math.max(10, Number(value || 60)))),
+})
+
+const enableWebNewsForPlaybook = computed<boolean>({
+  get: () => form.traderConfig?.enableWebNewsForPlaybook ?? true,
+  set: (value) => updateTraderConfigField('enableWebNewsForPlaybook', value),
+})
+
+const enableMacroCalendarGuard = computed<boolean>({
+  get: () => form.traderConfig?.enableMacroCalendarGuard ?? true,
+  set: (value) => updateTraderConfigField('enableMacroCalendarGuard', value),
+})
+
+function updateHardRiskField<K extends keyof NonNullable<StrategyConfig['hardRiskPolicy']>>(
+  key: K,
+  value: NonNullable<StrategyConfig['hardRiskPolicy']>[K]
+) {
+  form.hardRiskPolicy = {
+    ...(form.hardRiskPolicy || {}),
+    [key]: value,
+  }
+}
+
+const hardRiskKillSwitch = computed<boolean>({
+  get: () => Boolean(form.hardRiskPolicy?.killSwitch),
+  set: (value) => updateHardRiskField('killSwitch', value),
+})
+
+const hardRiskMaxDrawdownPct = computed<number>({
+  get: () => Number(form.hardRiskPolicy?.maxDrawdownPct ?? 8),
+  set: (value) => updateHardRiskField('maxDrawdownPct', Number(value || 8)),
+})
+
+const hardRiskMaxRiskPerTradePct = computed<number | undefined>({
+  get: () => {
+    const raw = form.hardRiskPolicy?.maxRiskPerTradePct
+    const n = raw == null ? NaN : Number(raw)
+    return Number.isFinite(n) && n > 0 ? n : undefined
+  },
+  set: (value) => {
+    const n = value == null ? NaN : Number(value)
+    updateHardRiskField('maxRiskPerTradePct', Number.isFinite(n) && n > 0 ? n : undefined)
   },
 })
 
@@ -913,20 +1653,6 @@ const rules: FormRules = {
   minOrderAmount: [
     { required: true, message: '请输入最小单次交易金额', trigger: 'blur' },
     { type: 'number', min: 1, message: '最小交易金额最小为 1 USDT', trigger: 'blur' }
-  ],
-  maxOrderAmount: [
-    { required: true, message: '请输入单笔最大保证金', trigger: 'blur' },
-    { type: 'number', min: 1, message: '最大交易金额最小为 1 USDT', trigger: 'blur' },
-    {
-      validator: (_rule, value: number, callback) => {
-        if (value < form.minOrderAmount) {
-          callback(new Error('最大交易金额必须大于等于最小交易金额'))
-          return
-        }
-        callback()
-      },
-      trigger: 'blur'
-    }
   ],
   maxPositionRatio: [
     { required: true, message: '请输入最大保证金占用', trigger: 'blur' },
@@ -977,6 +1703,10 @@ watch(
           normalizeStrategyConfig({
             ...defaultConfig,
             ...val,
+            traderConfig: {
+              ...defaultConfig.traderConfig!,
+              ...(val.traderConfig || {}),
+            },
             // 旧配置没有该字段时交给 normalizeStrategyConfig 按原交易风格补 20/30/50，
             // 避免 aggressive/conservative 被前端默认 30% 覆盖。
             maxPositionRatio: val.maxPositionRatio,
@@ -1014,6 +1744,7 @@ watch(
     if (syncingFromProps) return
     if (mode === 'rule') {
       form.decisionLlmModelId = undefined
+      form.executorLlmModelId = undefined
     }
     syncRuleConfigToForm()
   }
@@ -1049,7 +1780,7 @@ watch(
   () => form.useNewsAnalysis,
   (on) => {
     if (syncingFromProps) return
-    if (!on) {
+    if (!on && !enableWebNewsForPlaybook.value) {
       form.newsIntelligenceAgentId = undefined
     }
   }
@@ -1104,6 +1835,7 @@ async function loadLlmModels() {
 onMounted(() => {
   loadNewsAgents()
   loadLlmModels()
+  loadWatchlistFavorites()
 })
 
 async function validate(): Promise<boolean> {
@@ -1305,6 +2037,52 @@ defineExpose({ validate, getConfig, resetConfig })
   color: var(--color-text-muted);
   margin-top: 6px;
   line-height: 1.4;
+}
+
+.sniper-mode-banner {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(59, 130, 246, 0.06));
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 12px;
+  padding: 16px 18px !important;
+  margin-bottom: 20px !important;
+}
+
+.sniper-mode-banner__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.sniper-mode-banner__title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.expert-collapse {
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+.expert-collapse :deep(.el-collapse-item__header) {
+  padding: 0 16px;
+  background: var(--color-bg-elevated);
+  font-weight: 600;
+}
+
+.expert-collapse :deep(.el-collapse-item__content) {
+  padding: 16px;
+}
+
+.expert-collapse-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
 }
 
 .fixed-mode-card {
@@ -1727,6 +2505,111 @@ defineExpose({ validate, getConfig, resetConfig })
   font-size: 12px;
   color: var(--color-text-muted);
   font-weight: 400;
+}
+
+.section-head-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.section-head-row .section-title {
+  margin-bottom: 0;
+}
+
+.section-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--color-primary);
+}
+
+.section-badge--danger {
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+}
+
+.mode-picker-item {
+  margin-bottom: 0;
+}
+
+.advanced-section {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.cio-advanced-collapse {
+  border: none;
+  background: transparent;
+}
+
+.cio-advanced-collapse :deep(.el-collapse-item__header) {
+  background: transparent;
+  border-bottom: none;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.cio-advanced-collapse :deep(.el-collapse-item__wrap) {
+  background: transparent;
+  border-bottom: none;
+}
+
+.cio-advanced-collapse :deep(.el-collapse-item__content) {
+  padding-top: 12px;
+  padding-bottom: 4px;
+}
+
+.advanced-title {
+  color: var(--color-text-secondary);
+}
+
+.compact-radio-group {
+  display: inline-flex;
+  flex-wrap: nowrap;
+}
+
+.compact-radio-group :deep(.el-radio-button__inner) {
+  white-space: nowrap;
+}
+
+.kill-switch-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.tactical-schedule-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+
+.fixed-times-editor,
+.interval-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.time-tags-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.time-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 /* 行布局间距 */

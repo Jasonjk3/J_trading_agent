@@ -106,7 +106,8 @@
             <span class="side-chip" :class="order.side === 'buy' ? 'is-long' : 'is-short'">
               {{ order.side === 'buy' ? '买入' : '卖出' }}
             </span>
-            <span class="neutral-chip">{{ order.orderType === 'limit' ? '限价' : '市价' }}</span>
+            <span class="neutral-chip">{{ formatOrderType(order.orderType) }}</span>
+            <span v-if="order.executionRole === 'playbook_post_confirm_limit'" class="neutral-chip">确认后回抽</span>
             <span v-if="order.requestedLeverage" class="neutral-chip">{{ formatLeverage(order.requestedLeverage) }}</span>
           </div>
           <span class="order-status"><i />{{ statusLabel(order.status) }}</span>
@@ -122,6 +123,15 @@
             距现价 <strong class="mono">{{ signedPercent(order.distancePct) }}</strong>
           </span>
           <span v-else>等待价格触达</span>
+          <span v-if="order.stopLossPrice != null">
+            SL <strong class="mono">{{ formatPrice(order.stopLossPrice) }}</strong>
+          </span>
+          <span v-if="order.takeProfitPrice != null">
+            TP <strong class="mono">{{ formatPrice(order.takeProfitPrice) }}</strong>
+          </span>
+          <span v-if="order.expiresAt">
+            有效至 {{ formatShortTime(order.expiresAt) }}
+          </span>
           <span class="managed-badge">策略托管</span>
           <span class="locate">点击定位 K 线</span>
         </div>
@@ -231,6 +241,12 @@ function formatShortTime(value: string) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
   return `${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+function formatOrderType(value?: string) {
+  if (value === 'post_only') return 'Maker 限价 (Post-Only)'
+  if (value === 'limit') return '限价'
+  return '市价'
 }
 
 function statusLabel(value: string) {

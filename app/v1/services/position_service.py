@@ -6,7 +6,7 @@
 """
 持仓管理服务
 """
-from app.v1.services.query_contracts import query_coverage, trading_sandbox_mode
+from app.v1.services.query_contracts import query_coverage, resolve_account_is_sandbox, trading_sandbox_mode
 from decimal import Decimal
 from datetime import datetime
 from typing import Optional, List, Tuple, Dict, Any
@@ -43,6 +43,7 @@ class PositionService:
         session: AsyncSession,
         user_id: str,
         exchange: Optional[str] = None,
+        account_id: Optional[str] = None,
         symbol: Optional[str] = None,
         side: Optional[str] = None,
         page: int = 1,
@@ -50,18 +51,6 @@ class PositionService:
     ) -> Tuple[List[Dict[str, Any]], int, Optional[Dict[str, str]]]:
         """
         获取用户持仓列表
-        
-        Args:
-            session: 数据库会话
-            user_id: 用户ID
-            exchange: 交易所筛选
-            symbol: 交易对筛选
-            side: 持仓方向筛选
-            page: 页码
-            page_size: 每页数量
-            
-        Returns:
-            Tuple[持仓列表, 总数, 汇总信息]
         """
         exchange_enum = None
         if exchange:
@@ -77,6 +66,8 @@ class PositionService:
             enabled=True,
             bind_status=BindStatus.SUCCESS
         )
+        if account_id:
+            accounts = [acc for acc in accounts if str(acc.id) == account_id]
         
         if not accounts:
             return [], 0, {"totalNotional": "0", "totalUnrealizedPnl": "0", **query_coverage(0, []), "warnings": ["未找到已启用且已验证的账户"]}
@@ -89,9 +80,12 @@ class PositionService:
         for account in accounts:
             try:
                 positions = await self._fetch_positions_from_exchange(account, symbol)
+                account_remark = account.remark or account.exchange.value.upper()
                 for pos in positions:
                     if side and pos.get("side") != side:
                         continue
+                    pos.setdefault("accountId", str(account.id))
+                    pos.setdefault("accountRemark", account_remark)
                     all_positions.append(pos)
                     
                     notional = Decimal(pos.get("notional", "0"))
@@ -143,7 +137,8 @@ class PositionService:
                 api_key=api_key,
                 api_secret=api_secret,
                 passphrase=passphrase,
-                symbol=symbol
+                symbol=symbol,
+                is_sandbox=resolve_account_is_sandbox(account),
             )
         
         raise ValueError("不支持的交易所")
@@ -154,7 +149,9 @@ class PositionService:
         api_key: str,
         api_secret: str,
         passphrase: Optional[str],
-        symbol: Optional[str] = None
+        symbol: Optional[str] = None,
+        *,
+        is_sandbox: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """
         从OKX获取持仓数据
@@ -178,7 +175,7 @@ class PositionService:
                 API_KEY=api_key,
                 SECRET_KEY=api_secret,
                 PASSPHRASE=passphrase,
-                IS_SANDBOX=trading_sandbox_mode(),
+                IS_SANDBOX=trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox),
             )
             
             params = {}
@@ -221,19 +218,43 @@ class PositionService:
                         updated_at = datetime.fromtimestamp(timestamp_ms / 1000).isoformat()
                     except (ValueError, TypeError):
                         pass
-                
+
+                c_time = pos_data.get("cTime", "")
+                opened_at = None
+                if c_time:
+                    try:
+                        opened_at = datetime.fromtimestamp(int(c_time) / 1000).isoformat()
+                    except (ValueError, TypeError):
+                        pass
+
                 position_item = {
                     "id": f"{account_id}_{pos_data.get('posId', '')}",
+                    "posId": pos_data.get("posId", ""),
                     "exchange": ExchangeCode.OKX.value,
                     "symbol": inst_id,
+                    "instType": pos_data.get("instType") or ("SWAP" if inst_id.endswith("-SWAP") else "MARGIN"),
                     "side": side,
+                    "posSide": pos_side,
                     "quantity": str(abs(float(pos_qty))) if pos_qty else "0",
+                    "availPos": pos_data.get("availPos") or str(abs(float(pos_qty))) if pos_qty else "0",
                     "costPrice": avg_px or "0",
                     "markPrice": mark_px or "0",
                     "notional": notional_usd or "0",
                     "unrealizedPnl": upl or "0",
                     "unrealizedPnlRate": upl_rate_percent,
-                    "updatedAt": updated_at
+                    "lever": pos_data.get("lever") or "1",
+                    "mgnMode": pos_data.get("mgnMode") or "cross",
+                    "liqPx": pos_data.get("liqPx") or None,
+                    "imr": pos_data.get("imr") or "0",
+                    "mmr": pos_data.get("mmr") or "0",
+                    "margin": pos_data.get("margin") or "0",
+                    "mgnRatio": pos_data.get("mgnRatio") or None,
+                    "realizedPnl": pos_data.get("realizedPnl") or "0",
+                    "fee": pos_data.get("fee") or "0",
+                    "fundingFee": pos_data.get("fundingFee") or "0",
+                    "adl": pos_data.get("adl") or "1",
+                    "openedAt": opened_at,
+                    "updatedAt": updated_at,
                 }
                 positions.append(position_item)
             
@@ -242,6 +263,99 @@ class PositionService:
         except Exception as e:
             logger.error(f"获取OKX持仓失败: {e}")
             raise
+
+    async def fetch_protection_orders_from_exchange(
+        self,
+        account: ExchangeAccountModel,
+        inst_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """并发拉取账户未成交的止盈止损策略挂单（conditional / oco / trigger）。"""
+        if account.exchange != ExchangeCode.OKX:
+            return []
+
+        api_key = self._exchange_account_service.decrypt(account.api_key)
+        api_secret = self._exchange_account_service.decrypt(account.api_secret)
+        passphrase = self._exchange_account_service.decrypt(account.passphrase) if account.passphrase else None
+        if not passphrase:
+            return []
+
+        import asyncio
+        from lib.okx.okx_api import ApiService
+
+        client = ApiService(
+            API_KEY=api_key,
+            SECRET_KEY=api_secret,
+            PASSPHRASE=passphrase,
+            IS_SANDBOX=resolve_account_is_sandbox(account),
+        )
+
+        async def _query(ord_type: str) -> List[Dict[str, Any]]:
+            try:
+                rows = await client.get_algo_orders_pending(
+                    inst_type="SWAP",
+                    inst_id=inst_id,
+                    ord_type=ord_type,
+                    limit=100,
+                )
+                return rows if isinstance(rows, list) else []
+            except Exception as exc:
+                logger.warning("拉取 OKX 策略挂单失败 (account={}, ordType={}): {}", account.id, ord_type, exc)
+                return []
+
+        groups = await asyncio.gather(_query("conditional"), _query("oco"), _query("trigger"))
+        seen_ids = set()
+        normalized: List[Dict[str, Any]] = []
+        for rows in groups:
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                algo_id = str(item.get("algoId") or "")
+                if algo_id and algo_id in seen_ids:
+                    continue
+                if algo_id:
+                    seen_ids.add(algo_id)
+
+                tp_raw = item.get("tpTriggerPx")
+                sl_raw = item.get("slTriggerPx")
+                if not tp_raw and not sl_raw:
+                    continue
+
+                c_time = item.get("cTime")
+                created_at = datetime.now().isoformat()
+                if c_time:
+                    try:
+                        created_at = datetime.fromtimestamp(int(c_time) / 1000).isoformat()
+                    except (ValueError, TypeError):
+                        pass
+
+                def _opt_float(v: Any) -> Optional[float]:
+                    if v in (None, ""):
+                        return None
+                    try:
+                        val = float(v)
+                        return val if val > 0 else None
+                    except (TypeError, ValueError):
+                        return None
+
+                try:
+                    sz_val = abs(float(item.get("sz") or 0))
+                except (TypeError, ValueError):
+                    sz_val = 0.0
+
+                normalized.append(
+                    {
+                        "algoId": algo_id,
+                        "instId": item.get("instId", ""),
+                        "posSide": item.get("posSide") or "net",
+                        "side": item.get("side") or "",
+                        "ordType": item.get("ordType") or "conditional",
+                        "tpTriggerPx": _opt_float(tp_raw),
+                        "slTriggerPx": _opt_float(sl_raw),
+                        "sz": sz_val,
+                        "createdAt": created_at,
+                    }
+                )
+        return normalized
     
     def _convert_okx_pos_side(self, pos_side: str, pos_qty: str) -> str:
         """
@@ -277,6 +391,7 @@ class PositionService:
         session: AsyncSession,
         user_id: str,
         exchange: Optional[str] = None,
+        account_id: Optional[str] = None,
         symbol: Optional[str] = None,
         side: Optional[str] = None,
         page: int = 1,
@@ -284,18 +399,6 @@ class PositionService:
     ) -> Tuple[List[Dict[str, Any]], int, Optional[Dict[str, str]]]:
         """
         获取用户历史持仓列表
-        
-        Args:
-            session: 数据库会话
-            user_id: 用户ID
-            exchange: 交易所筛选
-            symbol: 交易对筛选
-            side: 持仓方向筛选
-            page: 页码
-            page_size: 每页数量
-            
-        Returns:
-            Tuple[历史持仓列表, 总数, 汇总信息]
         """
         exchange_enum = None
         if exchange:
@@ -311,6 +414,8 @@ class PositionService:
             enabled=True,
             bind_status=BindStatus.SUCCESS
         )
+        if account_id:
+            accounts = [acc for acc in accounts if str(acc.id) == account_id]
         
         if not accounts:
             return [], 0, {"totalPnl": "0", **query_coverage(0, []), "warnings": ["未找到已启用且已验证的账户"]}
@@ -322,9 +427,12 @@ class PositionService:
         for account in accounts:
             try:
                 history = await self._fetch_positions_history_from_exchange(account, symbol)
+                account_remark = account.remark or account.exchange.value.upper()
                 for pos in history:
                     if side and pos.get("side") != side:
                         continue
+                    pos.setdefault("accountId", str(account.id))
+                    pos.setdefault("accountRemark", account_remark)
                     all_history.append(pos)
                     
                     pnl = Decimal(pos.get("pnl", "0"))
@@ -375,7 +483,8 @@ class PositionService:
                 api_key=api_key,
                 api_secret=api_secret,
                 passphrase=passphrase,
-                symbol=symbol
+                symbol=symbol,
+                is_sandbox=resolve_account_is_sandbox(account),
             )
         
         raise ValueError("不支持的交易所")
@@ -386,7 +495,9 @@ class PositionService:
         api_key: str,
         api_secret: str,
         passphrase: Optional[str],
-        symbol: Optional[str] = None
+        symbol: Optional[str] = None,
+        *,
+        is_sandbox: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """
         从OKX获取历史持仓数据
@@ -410,7 +521,7 @@ class PositionService:
                 API_KEY=api_key,
                 SECRET_KEY=api_secret,
                 PASSPHRASE=passphrase,
-                IS_SANDBOX=trading_sandbox_mode(),
+                IS_SANDBOX=trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox),
             )
             
             params = {}

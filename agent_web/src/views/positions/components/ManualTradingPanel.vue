@@ -34,7 +34,7 @@
           remote
           reserve-keyword
           clearable
-          placeholder="搜索交易对，如 BTC-USDT / BTC-USDT-SWAP"
+          placeholder="搜索交易对或美股，如 BTC-USDT-SWAP / AAPL / 苹果"
           :remote-method="searchInstruments"
           :loading="searchingInstruments"
           class="symbol-select"
@@ -47,13 +47,17 @@
           >
             <div class="symbol-option">
               <span>{{ item.instId }}</span>
-              <span class="symbol-meta">{{ item.baseCcy || '-' }}/{{ item.quoteCcy || '-' }}</span>
+              <span class="symbol-meta">
+                {{ item.assetClass === 'us_stock' ? `美股 · ${item.name || item.baseCcy}` : `${item.baseCcy || '-'}/${item.quoteCcy || '-'}` }}
+              </span>
             </div>
           </el-option>
         </el-select>
         <div v-if="selectedInstrument" class="toolbar-meta">
+          <span v-if="selectedInstrument.assetClass === 'us_stock'">美股永续 · {{ selectedInstrument.name || selectedInstrument.baseCcy }}</span>
           <span>最小 {{ selectedInstrument.minSz || '-' }}</span>
           <span>精度 {{ selectedInstrument.lotSz || '-' }}</span>
+          <span v-if="selectedInstrument.maxLeverage">最高 {{ selectedInstrument.maxLeverage }}x</span>
         </div>
         <span v-if="isReadonlyAccount" class="readonly-tag">只读账户</span>
       </div>

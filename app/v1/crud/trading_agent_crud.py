@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 
-from sqlalchemy import and_, desc, func
+from sqlalchemy import and_, desc, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -52,20 +52,24 @@ async def get_trading_agent_by_id_and_user(
 
 async def get_trading_agents(
     session: AsyncSession,
-    user_id: str,
+    user_id: Optional[str] = None,
     status: Optional[TradingAgentStatus] = None,
     skip: int = 0,
     limit: int = 100
 ) -> List[TradingAgentModel]:
-    """获取交易 Agent 列表"""
-    conditions = [TradingAgentModel.user_id == user_id]
-    
+    """获取交易 Agent 列表（user_id 为 None 或空字符串时查询全部用户，供后台调度器使用）。"""
+    conditions = []
+    if user_id:
+        conditions.append(TradingAgentModel.user_id == user_id)
+
     if status is not None:
         conditions.append(TradingAgentModel.status == status)
-    
-    query = select(TradingAgentModel).where(and_(*conditions))
-    query = query.order_by(desc(TradingAgentModel.created_at)).offset(skip).limit(limit)
-    
+
+    query = select(TradingAgentModel)
+    if conditions:
+        query = query.where(and_(*conditions))
+    query = query.order_by(desc(TradingAgentModel.is_pinned), desc(TradingAgentModel.created_at)).offset(skip).limit(limit)
+
     result = await session.execute(query)
     return list(result.scalars().all())
 
@@ -166,6 +170,39 @@ async def update_trading_agent_status(
         agent.last_run_at = last_run_at
     agent.updated_at = datetime.now()
     
+    await session.flush()
+    await session.refresh(agent)
+    return agent
+
+
+async def set_trading_agent_pinned(
+    session: AsyncSession,
+    agent_id: str,
+    user_id: str,
+    pinned: bool = True,
+) -> Optional[TradingAgentModel]:
+    """置顶或取消置顶交易 Agent（单用户同时仅置顶一个，作为默认进入的 Agent）。"""
+    agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
+    if not agent:
+        return None
+
+    if pinned:
+        await session.execute(
+            update(TradingAgentModel)
+            .where(
+                and_(
+                    TradingAgentModel.user_id == user_id,
+                    TradingAgentModel.is_pinned.is_(True),
+                    TradingAgentModel.id != agent_id,
+                )
+            )
+            .values(is_pinned=False)
+        )
+        agent.is_pinned = True
+    else:
+        agent.is_pinned = False
+
+    agent.updated_at = datetime.now()
     await session.flush()
     await session.refresh(agent)
     return agent

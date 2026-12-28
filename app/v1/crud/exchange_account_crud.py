@@ -107,7 +107,8 @@ async def create_exchange_account(
     passphrase: Optional[str] = None,
     remark: Optional[str] = None,
     read_only: bool = False,
-    enabled: bool = True
+    enabled: bool = True,
+    is_sandbox: bool = False,
 ) -> ExchangeAccountModel:
     """创建交易所账户"""
     account = ExchangeAccountModel(
@@ -120,6 +121,7 @@ async def create_exchange_account(
         remark=remark,
         read_only=read_only,
         enabled=enabled,
+        is_sandbox=bool(is_sandbox),
         bind_status=BindStatus.NEVER,
         created_at=datetime.now(),
         updated_at=datetime.now()

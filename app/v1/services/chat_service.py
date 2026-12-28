@@ -76,42 +76,29 @@ class ChatService:
                 return await self._get_or_create_llm(None, db_session)
             
             try:
-                from core.llm.llm_factory import LLMFactory
-                from app.v1.crud.model_management_crud import get_model_by_model_id, get_api_config_by_id
-                
+                from app.v1.crud.model_management_crud import get_model_by_model_id
+                from app.v1.services.managed_llm_service import build_llm_from_managed_model
+
                 # 使用传入的db_session查询模型信息
                 model = await get_model_by_model_id(db_session, model_id)
                 if not model:
                     logger.warning(f"未找到模型ID: {model_id}，使用默认模型")
                     return await self._get_or_create_llm(None, db_session)
-                
-                # 获取API配置
-                api_config = None
-                if model.api_config_id:
-                    api_config = await get_api_config_by_id(db_session, model.api_config_id)
-                
-                if not api_config or not api_config.api_key:
-                    logger.warning(f"模型 {model_id} 的API配置无效，使用默认模型")
-                    return await self._get_or_create_llm(None, db_session)
-                
-                # 使用模型信息创建LLM
-                self.llm = LLMFactory.create_llm_direct(
-                    model_name=model.model_id,
-                    api_key=api_config.api_key,
-                    api_type=LLMFactory._infer_api_type(model.model_id),
-                    api_url=api_config.api_url,
+
+                # 统一通过模型管理构造 LLM，确保思考程度、custom_params、temperature 兼容等全部生效
+                self.llm, build_err, _ = await build_llm_from_managed_model(
+                    db_session,
+                    model.id,
                     temperature=0.7,
-                    max_tokens=getattr(model, "max_output_tokens", None) or model.max_tokens or 2048,
-                    use_max_completion_tokens=bool(model.use_max_completion_tokens),
                 )
-                
+
                 if self.llm:
                     # 初始化意图识别和路由组件
                     self.intent_recognizer = IntentRecognizer(self.llm)
                     self.intent_router = IntentRouter(self.agent_registry, self.llm)
                     logger.info(f"ChatService使用模型 {model_id} 创建LLM实例成功")
                 else:
-                    logger.error(f"ChatService使用模型 {model_id} 创建LLM实例失败")
+                    logger.error(f"ChatService使用模型 {model_id} 创建LLM实例失败: {build_err}")
                     return await self._get_or_create_llm(None, db_session)
             except Exception as e:
                 logger.error(f"ChatService使用模型 {model_id} 创建LLM实例失败: {e}", exc_info=True)
@@ -123,21 +110,21 @@ class ChatService:
             try:
                 from core.llm.llm_factory import LLMFactory
                 
-                # 使用新的配置方式创建LLM（使用常量定义）
-                self.llm = LLMFactory.create_llm(
-                    model_name=LLMModels.GPT_4O,
-                    temperature=0.7,
-                    max_tokens=2048,
-                    api_key_env=LLMModels.OPENAI_API_KEY_ENV
-                )
-                
-                if self.llm:
-                    # 初始化意图识别和路由组件
-                    self.intent_recognizer = IntentRecognizer(self.llm)
-                    self.intent_router = IntentRouter(self.agent_registry, self.llm)
-                    logger.info("ChatService创建默认LLM实例成功")
-                else:
-                    logger.error("ChatService创建默认LLM实例失败")
+                # 默认模型统一来自数据库「模型管理」（is_default=1），无本地兜底
+                if not db_session:
+                    logger.error("ChatService 无法解析默认模型：缺少数据库会话")
+                    return None
+
+                from app.v1.services.managed_llm_service import resolve_default_llm
+
+                self.llm, error, display_name = await resolve_default_llm(db_session, temperature=0.7)
+                if self.llm is None:
+                    logger.error(f"ChatService 创建默认LLM实例失败: {error}")
+                    return None
+
+                self.intent_recognizer = IntentRecognizer(self.llm)
+                self.intent_router = IntentRouter(self.agent_registry, self.llm)
+                logger.info(f"ChatService创建默认LLM实例成功: {display_name}")
             except Exception as e:
                 logger.error(f"ChatService创建默认LLM实例失败: {e}", exc_info=True)
                 return None

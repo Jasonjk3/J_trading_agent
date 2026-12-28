@@ -259,9 +259,15 @@ class VirtualAccount:
         slippage_cost = abs(exec_price - current_price) * quantity
         margin_used = (amount / execution_leverage).quantize(Decimal('0.00000001'), rounding=ROUND_DOWN)
         
-        # 检查余额
+        # 检查余额（同向浮盈滚仓时允许动用已产生的未实现浮盈作为全仓保证金，与 OKX 全仓 availEq 一致）
         if trade_type == 'open':
-            if self.balance < margin_used + fee:
+            target_side = 'long' if side == 'buy' else 'short'
+            floating_profit_credit = (
+                max(Decimal('0'), position_before.unrealized_pnl)
+                if (position_before is not None and position_before.side == target_side)
+                else Decimal('0')
+            )
+            if self.balance + floating_profit_credit < margin_used + fee:
                 return None
         else:
             position = self.positions.get(symbol)

@@ -12,6 +12,8 @@ export type CloseType = 'liquidation' | 'partial_liquidation' | 'adl' | 'deliver
 /** 持仓列表项 */
 export interface PositionListItem {
   id: string
+  accountId?: string
+  accountRemark?: string
   exchange: ExchangeCode
   symbol: string
   side: PositionSide
@@ -27,6 +29,8 @@ export interface PositionListItem {
 /** 历史持仓列表项 */
 export interface PositionHistoryItem {
   id: string
+  accountId?: string
+  accountRemark?: string
   exchange: ExchangeCode
   symbol: string
   side: PositionSide
@@ -44,6 +48,7 @@ export interface PositionHistoryItem {
 /** 持仓列表查询参数 */
 export interface PositionListParams {
   exchange?: ExchangeCode
+  accountId?: string
   symbol?: string
   side?: PositionSide
   page?: number
@@ -53,6 +58,7 @@ export interface PositionListParams {
 /** 历史持仓查询参数 */
 export interface PositionHistoryParams {
   exchange?: ExchangeCode
+  accountId?: string
   symbol?: string
   side?: PositionSide
   page?: number

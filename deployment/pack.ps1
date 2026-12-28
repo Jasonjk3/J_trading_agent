@@ -3,7 +3,7 @@
 #
 #   .\deployment\pack.ps1                        # write to %TEMP%, print scp commands
 #   .\deployment\pack.ps1 -Out D:\bundle.tar.gz  # custom output path
-#   .\deployment\pack.ps1 -IncludeEnv            # also include deployment\.env.production
+#   .\deployment\pack.ps1 -IncludeEnv            # also ship the root .env (contains secrets)
 #
 # Excludes .git / node_modules / dist / __pycache__ / .venv / docs, so the
 # archive is usually tens of MB. On the server: extract, then run bash deploy.sh
@@ -47,13 +47,13 @@ $excludes = @(
     '--exclude=.venv'
     '--exclude=venv'
     '--exclude=*.log'
-    '--exclude=.env'
     '--exclude=doc'
     '--exclude=tmp-*'
     '--exclude=*.tar.gz'
 )
+# 根目录 .env 是唯一配置文件，含真实密钥：默认不打包，需要连配置一起上传时加 -IncludeEnv
 if (-not $IncludeEnv) {
-    $excludes += '--exclude=deployment/.env.production'
+    $excludes += '--exclude=.env'
 }
 
 Write-Host ("[pack] source : " + $root)
@@ -68,7 +68,7 @@ if ($LASTEXITCODE -ne 0) { throw ("pack failed, tar exit code " + $LASTEXITCODE)
 $size = [math]::Round((Get-Item $Out).Length / 1MB, 1)
 Write-Host ("[pack] done   : " + $Out + " (" + $size + " MB)") -ForegroundColor Green
 if ($IncludeEnv) {
-    Write-Host '[pack] WARNING: deployment/.env.production (real secrets) is inside the archive.' -ForegroundColor Yellow
+    Write-Host '[pack] WARNING: the root .env (real secrets) is inside the archive.' -ForegroundColor Yellow
 }
 
 $name = Split-Path $Out -Leaf
@@ -79,5 +79,5 @@ Write-Host ''
 Write-Host '---- then run this on the server ----' -ForegroundColor Cyan
 Write-Host ('mkdir -p /opt/agent_trading && tar -xzf /opt/' + $name + ' -C /opt/agent_trading && cd /opt/agent_trading && bash deploy.sh')
 Write-Host ''
-Write-Host 'If the archive has no deployment/.env.production, the first deploy.sh run' -ForegroundColor Gray
+Write-Host 'If the archive has no .env, the first deploy.sh run generates it from' -ForegroundColor Gray
 Write-Host 'generates the template and exits; fill it in and run deploy.sh again.' -ForegroundColor Gray

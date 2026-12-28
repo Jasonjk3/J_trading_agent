@@ -52,10 +52,14 @@ class ExistingLLMProvider:
             extra.pop(key, None)
         payload = {**extra, "model": model,
                    "messages": [item.to_payload() for item in messages],
-                   "temperature": getattr(llm, "temperature", 0.7), "stream": False}
+                   "stream": False}
+        if bool(getattr(llm, "send_temperature", True)):
+            temp = getattr(llm, "temperature", 0.7)
+            if temp is not None:
+                payload["temperature"] = temp
         completion_limit = getattr(llm, "max_completion_tokens", None)
         use_completion = bool(getattr(llm, "use_max_completion_tokens", False) or
-                              completion_limit is not None or model.startswith(("o1", "o3")))
+                              completion_limit is not None or model.lower().startswith(("o1", "o3", "o4", "gpt-5")))
         configured_limit = completion_limit or getattr(llm, "max_tokens", None) or 2048
         payload["max_completion_tokens" if use_completion else "max_tokens"] = min(
             configured_limit, max_tokens if max_tokens is not None else configured_limit)

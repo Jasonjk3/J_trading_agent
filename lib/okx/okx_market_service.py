@@ -35,28 +35,30 @@ class OkxMarketService:
         return sorted(rows, key=lambda row: Decimal(row[key]), reverse=metric != "losers")[:limit]
     
     def __init__(self, api_key: str = None, secret_key: str = None, passphrase: str = None, 
-                 is_sandbox: bool = True, proxy: str = None):
-        """初始化OKX市场数据服务
+                 is_sandbox: Optional[bool] = None, proxy: str = None):
+        """初始化OKX市场数据服务（公共行情支持免 API Key 直连）
         
         Args:
-            api_key: OKX API密钥，如果为None则从环境变量获取
-            secret_key: OKX Secret密钥，如果为None则从环境变量获取
-            passphrase: OKX Passphrase，如果为None则从环境变量获取
-            is_sandbox: 是否使用沙盒环境，默认True
+            api_key: OKX API密钥，可选；公共行情接口无需密钥
+            secret_key: OKX Secret密钥，可选
+            passphrase: OKX Passphrase，可选
+            is_sandbox: 是否使用沙盒环境；无密钥时默认 False（拉取正式公共行情）
             proxy: 代理设置，如果为None则从环境变量获取
         """
-        # 从参数或环境变量获取API配置
-        self.api_key = api_key or os.getenv("OKX_API_KEY", "")
-        self.secret_key = secret_key or os.getenv("OKX_SECRET_KEY", "")
-        self.passphrase = passphrase or os.getenv("OKX_PASSPHRASE", "")
-        self.is_sandbox = is_sandbox if api_key else (os.getenv("OKX_IS_SANDBOX", "false").lower() == "true")
+        # 从参数或环境变量获取API配置（公共行情允许为空）
+        self.api_key = api_key if api_key is not None else os.getenv("OKX_API_KEY", "")
+        self.secret_key = secret_key if secret_key is not None else os.getenv("OKX_SECRET_KEY", "")
+        self.passphrase = passphrase if passphrase is not None else os.getenv("OKX_PASSPHRASE", "")
+        has_credentials = all([self.api_key, self.secret_key, self.passphrase])
+        if is_sandbox is not None:
+            self.is_sandbox = bool(is_sandbox)
+        elif has_credentials:
+            self.is_sandbox = os.getenv("OKX_IS_SANDBOX", "false").lower() == "true"
+        else:
+            self.is_sandbox = False
         self.proxy = proxy or os.getenv("OKX_PROXY", None)
         
-        # 验证必要的配置
-        if not all([self.api_key, self.secret_key, self.passphrase]):
-            raise ValueError("API配置不完整，请提供api_key、secret_key和passphrase")
-        
-        # 初始化API服务
+        # 初始化API服务（无密钥时仍可调用 /market/*、/public/*、/system/* 公共接口）
         self.api = ApiService(
             API_KEY=self.api_key,
             SECRET_KEY=self.secret_key,

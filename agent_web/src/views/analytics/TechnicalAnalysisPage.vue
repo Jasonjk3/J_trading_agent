@@ -34,7 +34,7 @@
               clearable
               :remote-method="loadSymbols"
               :loading="symbolLoading"
-              placeholder="如 BTCUSDT"
+              placeholder="如 BTCUSDT / AAPL-USDT-SWAP"
               class="form-control"
             >
               <el-option

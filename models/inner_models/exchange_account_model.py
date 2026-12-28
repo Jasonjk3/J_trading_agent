@@ -51,6 +51,7 @@ class ExchangeAccountModel(Base):
     last_verified_at = Column(DateTime, nullable=True, comment="最后校验时间")
     enabled = Column(Boolean, default=True, nullable=False, index=True, comment="是否启用")
     read_only = Column(Boolean, default=False, nullable=False, comment="是否只读（仅查询，不交易）")
+    is_sandbox = Column(Boolean, default=False, nullable=False, comment="是否为模拟盘账户（True=模拟盘，False=实盘）")
     created_at = Column(DateTime, default=datetime.now, nullable=False, comment="创建时间")
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False, comment="更新时间")
 

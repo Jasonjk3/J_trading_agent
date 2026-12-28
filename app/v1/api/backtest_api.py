@@ -279,6 +279,50 @@ async def stop_backtest(
         )
 
 
+@router.post("/{backtest_id}/resume", summary="恢复中断的回测任务")
+async def resume_backtest(
+    backtest_id: str,
+    req: Request,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: UserModel = Depends(get_current_user),
+    service: BacktestService = Depends(get_backtest_service)
+):
+    """
+    恢复因后端重启或异常中断的回测任务（存在断点时原地续跑，无断点时从起点安全恢复）
+    """
+    try:
+        success, message, has_checkpoint, checkpoint_step = await service.prepare_resume(
+            session=session,
+            backtest_id=backtest_id,
+            user_id=current_user.id,
+        )
+        if not success:
+            return ApiResponse.failed_response(
+                msg=message,
+                code=ResponseCode.FAILED.value,
+            )
+
+        await session.commit()
+
+        from backtest.backtest_runner import start_backtest_task
+        start_backtest_task(backtest_id=backtest_id, db=req.app.state.db, resume=True)
+
+        return ApiResponse.success_response(
+            msg=message,
+            data={
+                "id": backtest_id,
+                "resumedFromCheckpoint": has_checkpoint,
+                "resumedStep": checkpoint_step,
+            },
+        )
+    except Exception as e:
+        await session.rollback()
+        return ApiResponse.failed_response(
+            msg=f"恢复失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value,
+        )
+
+
 @router.post("/{backtest_id}/rerun", summary="重新运行回测")
 async def rerun_backtest(
     backtest_id: str,

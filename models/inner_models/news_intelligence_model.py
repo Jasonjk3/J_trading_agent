@@ -28,7 +28,13 @@ class NewsIntelligenceAgentModel(Base):
     sectors = Column(JSON, nullable=False, default=list, comment="金融方向 code 列表")
     custom_keywords = Column(String(500), nullable=True, comment="自定义关键词")
     symbol_codes = Column(String(500), nullable=True, comment="相关标的代码")
-    llm_model_id = Column(Integer, nullable=False, comment="LLM 模型 ID")
+    collection_mode = Column(
+        String(32),
+        nullable=False,
+        default="api_hybrid",
+        comment="采集模式: api_hybrid(多源API+AI提炼) | api_only(纯API零Token) | llm_search(旧版LLM搜索)",
+    )
+    llm_model_id = Column(Integer, nullable=True, comment="LLM 模型 ID（api_only 模式可为空）")
     interval_minutes = Column(Integer, nullable=False, default=60, comment="采集间隔（分钟）")
     max_items_per_batch = Column(Integer, nullable=False, default=10, comment="单次条数上限")
     temperature = Column(Float, nullable=False, default=0.3, comment="采样温度")
@@ -63,6 +69,10 @@ class NewsIntelligenceItemModel(Base):
     event_time = Column(DateTime, nullable=True, index=True, comment="资讯发布时间")
     ingested_at = Column(DateTime, nullable=False, comment="入库时间")
     sort_time = Column(DateTime, nullable=False, index=True, comment="展示排序时间")
+    sentiment = Column(String(16), nullable=True, index=True, comment="情绪方向: bullish|bearish|neutral")
+    importance = Column(Integer, nullable=False, default=1, comment="重要度星级 1-3")
+    event_type = Column(String(32), nullable=False, default="news", comment="条目类型: news|macro_calendar")
+    related_symbols = Column(JSON, nullable=True, comment="关联标的列表")
     dedup_hash = Column(String(64), nullable=True, comment="去重哈希")
 
     __table_args__ = (

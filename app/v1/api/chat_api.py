@@ -53,9 +53,23 @@ async def assistant_models(current_user=Depends(get_current_user), service=Depen
 @router.get("/tools", summary="当前用户已启用的只读工具")
 async def assistant_tools(current_user=Depends(get_current_user), db_session=Depends(get_db_session)):
     from app.v1.services.agent_conversation_service import tools_for_user
+    from app.v1.services.quant_tool_registry import TOOLSET_VERSION_ROUTED, summarize_tool_groups
     tools = await tools_for_user(current_user.id, db_session)
-    return ApiResponse.success_response(data={"version": "quant-read-v1", "items": [
-        {"name": tool.name, "description": tool.description, "side_effect": tool.side_effect} for tool in tools]})
+    return ApiResponse.success_response(data={
+        "version": TOOLSET_VERSION_ROUTED,
+        "routing_enabled": True,
+        "groups": summarize_tool_groups(tools),
+        "items": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "side_effect": tool.side_effect,
+                "group": tool.group,
+                "always_expose": tool.always_expose,
+            }
+            for tool in tools
+        ],
+    })
 
 
 @router.post("/", summary="发送消息")

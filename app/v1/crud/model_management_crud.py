@@ -105,6 +105,9 @@ async def create_api_config(
     return config
 
 
+_NULLABLE_API_CONFIG_FIELDS = {"api_url", "extra_headers", "extra_params", "description"}
+
+
 async def update_api_config(
     session: AsyncSession,
     config_id: int,
@@ -116,7 +119,7 @@ async def update_api_config(
         return None
     
     for key, value in data.items():
-        if value is not None:
+        if value is not None or key in _NULLABLE_API_CONFIG_FIELDS:
             setattr(config, key, value)
     
     await session.flush()
@@ -199,8 +202,12 @@ async def get_models(
     query = select(ModelCompareModel)
     if conditions:
         query = query.where(and_(*conditions))
-    query = query.order_by(ModelCompareModel.sort_order, ModelCompareModel.provider, ModelCompareModel.name)
-    
+    query = query.order_by(
+        desc(ModelCompareModel.is_default),
+        ModelCompareModel.sort_order,
+        ModelCompareModel.provider,
+        ModelCompareModel.name,
+    )
     result = await session.execute(query)
     return list(result.scalars().all())
 
@@ -230,6 +237,56 @@ async def get_model_by_model_id(
     return result.scalar_one_or_none()
 
 
+async def get_default_model(
+    session: AsyncSession,
+    user_id: Optional[str] = None
+) -> Optional[ModelCompareModel]:
+    """获取默认模型（is_default=1 且已启用）
+
+    这是「Agent 未显式绑定模型」时唯一的来源：数据库里显式指定的默认模型。
+    没有显式默认模型时返回 None，不做任何本地兜底。
+    """
+    conditions = [
+        ModelCompareModel.is_default == 1,
+        ModelCompareModel.is_active == 1,
+    ]
+    if user_id:
+        conditions.append(ModelCompareModel.user_id == user_id)
+
+    query = (
+        select(ModelCompareModel)
+        .where(and_(*conditions))
+        .order_by(ModelCompareModel.id)
+        .limit(1)
+    )
+    result = await session.execute(query)
+    return result.scalar_one_or_none()
+
+
+async def set_default_model(
+    session: AsyncSession,
+    model_id: int,
+    user_id: Optional[str] = None
+) -> bool:
+    """设置默认模型，并清除其他模型的默认标记（全局只保留一个）"""
+    conditions = [ModelCompareModel.is_default == 1]
+    if user_id:
+        conditions.append(ModelCompareModel.user_id == user_id)
+
+    await session.execute(
+        update(ModelCompareModel).where(and_(*conditions)).values(is_default=0)
+    )
+
+    model = await get_model_by_id(session, model_id)
+    if not model:
+        return False
+
+    model.is_default = 1
+    model.is_active = 1
+    await session.flush()
+    return True
+
+
 async def create_model(
     session: AsyncSession,
     data: Dict[str, Any]
@@ -240,6 +297,19 @@ async def create_model(
     await session.flush()
     await session.refresh(model)
     return model
+
+
+_NULLABLE_MODEL_FIELDS = {
+    "description",
+    "max_tokens",
+    "max_output_tokens",
+    "thinking_budget_tokens",
+    "timeout_seconds",
+    "api_config_id",
+    "custom_params",
+    "supported_tools",
+    "tags",
+}
 
 
 async def update_model(
@@ -253,7 +323,7 @@ async def update_model(
         return None
     
     for key, value in data.items():
-        if value is not None:
+        if value is not None or key in _NULLABLE_MODEL_FIELDS:
             setattr(model, key, value)
     
     await session.flush()

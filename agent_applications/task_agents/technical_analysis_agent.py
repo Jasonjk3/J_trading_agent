@@ -142,27 +142,17 @@ class TechnicalAnalysisAgent(TaskAgentMixin, TaskBaseAgent):
             self._init_llm()
     
     def _init_llm(self):
-        """初始化 LLM 客户端"""
-        try:
-            logger.info(
-                f"[{self.agent_name}] 进入默认 LLM 初始化路径: "
-                "model=deepseek-chat, api_key_env=DEEPSEEK_API_KEY, api_url=default"
-            )
-            self.llm = LLMFactory.create_llm(
-                model_name="deepseek-chat",
-                api_key_env="DEEPSEEK_API_KEY",
-                temperature=0.3,
-                max_tokens=2048
-            )
-            if self.llm:
-                logger.info(
-                    f"[{self.agent_name}] LLM 初始化成功: "
-                    f"class={self.llm.__class__.__name__}, api_url={getattr(self.llm, 'api_url', None)}"
-                )
-            else:
-                logger.warning(f"[{self.agent_name}] LLM 初始化失败")
-        except Exception as e:
-            logger.error(f"[{self.agent_name}] 初始化 LLM 失败: {e}")
+        """初始化 LLM 客户端。
+
+        模型统一来自数据库「模型管理」：由调用方（technical_analysis_service）
+        按模型管理记录构造后传入，或通过 agent.llm 注入。
+        这里不再用环境变量造一个默认模型。
+        """
+        self.llm = None
+        logger.warning(
+            f"[{self.agent_name}] 未注入 LLM：请在「模型管理」中配置默认模型，"
+            "或创建 Agent 时传入 llm / model_id"
+        )
     
     def _get_market_service(self):
         """获取市场服务（延迟初始化）"""

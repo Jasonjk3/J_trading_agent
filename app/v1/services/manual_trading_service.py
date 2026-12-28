@@ -3,6 +3,7 @@
 """
 手工实盘交易服务
 """
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Dict, List, Optional, Tuple
 
@@ -12,9 +13,18 @@ from app.v1.crud.exchange_account_crud import get_exchange_account_by_id_and_use
 from app.v1.services.exchange_account_service import ExchangeAccountService
 from models.inner_models.exchange_account_model import BindStatus, ExchangeAccountModel, ExchangeCode
 from lib.okx.okx_api import ApiService
+from lib.okx.stock_perps import (
+    OKX_STOCK_INST_CATEGORY,
+    POPULAR_US_STOCK_PERPS,
+    get_stock_perp_meta,
+    register_stock_perp_bases,
+)
 from lib.okx.utils import NonRetryableRequestError
-from app.v1.schemas.manual_trading_schema import PlaceManualOrderRequest
-from app.v1.services.query_contracts import trading_sandbox_mode
+from app.v1.schemas.manual_trading_schema import (
+    PlaceManualOrderRequest,
+    PlacePositionTpSlRequest,
+)
+from app.v1.services.query_contracts import resolve_account_is_sandbox
 
 
 class ManualTradingService:
@@ -35,14 +45,44 @@ class ManualTradingService:
         client = self._build_okx_client(account)
         instruments = await client.get_instruments(inst_type=inst_type)
 
-        keyword_upper = (keyword or "").strip().upper()
+        keyword_raw = (keyword or "").strip()
+        keyword_upper = keyword_raw.upper()
+        popular_crypto_order = {
+            "BTC-USDT-SWAP": 0, "ETH-USDT-SWAP": 1, "SOL-USDT-SWAP": 2,
+            "BNB-USDT-SWAP": 3, "XRP-USDT-SWAP": 4, "DOGE-USDT-SWAP": 5,
+            "BTC-USDT": 0, "ETH-USDT": 1, "SOL-USDT": 2, "BNB-USDT": 3,
+        }
+        popular_stock_order = {
+            f"{item['base']}-USDT-SWAP": 10 + idx
+            for idx, item in enumerate(POPULAR_US_STOCK_PERPS)
+        }
+
+        discovered_stock_bases: List[str] = []
         result = []
         for item in instruments:
             inst_id = item.get("instId", "")
-            base_ccy = item.get("baseCcy", "")
-            quote_ccy = item.get("quoteCcy", "")
-            if keyword_upper and keyword_upper not in inst_id.upper() and keyword_upper not in base_ccy.upper() and keyword_upper not in quote_ccy.upper():
-                continue
+            parts = inst_id.split("-")
+            base_ccy = item.get("baseCcy") or item.get("ctValCcy") or (parts[0] if parts else "")
+            quote_ccy = item.get("quoteCcy") or item.get("settleCcy") or (parts[1] if len(parts) > 1 else "")
+            is_us_stock = (
+                str(item.get("instCategory") or "") == OKX_STOCK_INST_CATEGORY
+                and inst_id.endswith("-USDT-SWAP")
+            )
+            stock_name = None
+            if is_us_stock and base_ccy:
+                discovered_stock_bases.append(base_ccy)
+                stock_name = get_stock_perp_meta(base_ccy).get("name")
+
+            if keyword_upper:
+                matched = (
+                    keyword_upper in inst_id.upper()
+                    or keyword_upper in base_ccy.upper()
+                    or keyword_upper in quote_ccy.upper()
+                    or (stock_name and keyword_upper in stock_name.upper())
+                    or (is_us_stock and keyword_raw in {"美股", "股票", "STOCK", "US", "us", "stock"})
+                )
+                if not matched:
+                    continue
 
             result.append(
                 {
@@ -55,10 +95,24 @@ class ManualTradingService:
                     "lotSz": item.get("lotSz") or None,
                     "minSz": item.get("minSz") or None,
                     "state": item.get("state") or None,
+                    "assetClass": "us_stock" if is_us_stock else "crypto",
+                    "name": stock_name,
+                    "maxLeverage": item.get("lever") or None,
                 }
             )
 
-        result.sort(key=lambda row: (row["state"] != "live", row["instId"]))
+        if discovered_stock_bases:
+            register_stock_perp_bases(discovered_stock_bases)
+
+        def _sort_key(row: Dict) -> Tuple[int, int, str]:
+            inst_id = row["instId"]
+            priority = popular_crypto_order.get(
+                inst_id,
+                popular_stock_order.get(inst_id, 1000),
+            )
+            return (0 if row["state"] == "live" else 1, priority, inst_id)
+
+        result.sort(key=_sort_key)
         return result[:80]
 
     async def get_snapshot(
@@ -219,6 +273,88 @@ class ManualTradingService:
             "sMsg": result.get("sMsg"),
         }
 
+    async def place_position_tpsl(
+        self,
+        session: AsyncSession,
+        user_id: str,
+        request: PlacePositionTpSlRequest,
+    ) -> Dict:
+        """为当前实盘持仓一键设置 OKX 策略止盈止损（conditional / oco）。"""
+        if request.tpTriggerPx is None and request.slTriggerPx is None:
+            raise ValueError("止盈触发价与止损触发价至少填写一项")
+        if request.ordType == "oco" and (request.tpTriggerPx is None or request.slTriggerPx is None):
+            raise ValueError("双向 OCO 策略单必须同时提供止盈触发价和止损触发价")
+
+        account = await self._get_account(session, user_id, request.accountId, require_writable=True)
+        client = self._build_okx_client(account)
+
+        td_mode = request.tdMode
+        pos_side: Optional[str] = request.side
+        try:
+            raw_positions = await client.get_account_positions(inst_id=request.symbol)
+            for item in raw_positions or []:
+                if not isinstance(item, dict):
+                    continue
+                if self._to_decimal(item.get("pos")) == 0:
+                    continue
+                raw_pos_side = str(item.get("posSide") or "net")
+                if raw_pos_side == "net":
+                    pos_side = "net"
+                    td_mode = td_mode or str(item.get("mgnMode") or "cross")
+                    break
+                if raw_pos_side == request.side:
+                    pos_side = raw_pos_side
+                    td_mode = td_mode or str(item.get("mgnMode") or "cross")
+                    break
+        except Exception:
+            pass
+
+        td_mode = td_mode or "cross"
+        close_side = "sell" if request.side == "long" else "buy"
+        sz_str = format(Decimal(str(request.sz)).normalize(), "f")
+        tp_px_str = format(Decimal(str(request.tpTriggerPx)).normalize(), "f") if request.tpTriggerPx is not None else None
+        sl_px_str = format(Decimal(str(request.slTriggerPx)).normalize(), "f") if request.slTriggerPx is not None else None
+
+        try:
+            result = await client.place_algo_order(
+                inst_id=request.symbol,
+                td_mode=td_mode,
+                side=close_side,
+                ord_type=request.ordType,
+                sz=sz_str,
+                pos_side=None if pos_side == "net" else pos_side,
+                reduce_only=True,
+                tp_trigger_px=tp_px_str,
+                tp_trigger_px_type="mark" if tp_px_str else None,
+                tp_ord_px="-1" if tp_px_str else None,
+                sl_trigger_px=sl_px_str,
+                sl_trigger_px_type="mark" if sl_px_str else None,
+                sl_ord_px="-1" if sl_px_str else None,
+            )
+        except NonRetryableRequestError as e:
+            raise ValueError(str(e))
+
+        s_code = str(result.get("sCode") or "0")
+        if s_code not in ("0", ""):
+            raise ValueError(str(result.get("sMsg") or f"OKX 策略下单被拒绝 (sCode={s_code})"))
+
+        algo_id = str(result.get("algoId") or "")
+        order_obj = {
+            "algoId": algo_id,
+            "ordType": request.ordType,
+            "tpTriggerPx": request.tpTriggerPx,
+            "slTriggerPx": request.slTriggerPx,
+            "sz": request.sz,
+            "coveragePct": request.coveragePct,
+            "createdAt": datetime.now().isoformat(),
+        }
+        mode_cn = "双向止盈止损(OCO)" if request.ordType == "oco" else "条件止盈止损"
+        return {
+            "algoId": algo_id,
+            "order": order_obj,
+            "message": f"已下发 OKX {mode_cn}策略单（{algo_id or 'OK'}）",
+        }
+
     async def _get_account(
         self,
         session: AsyncSession,
@@ -249,7 +385,7 @@ class ManualTradingService:
             API_KEY=api_key,
             SECRET_KEY=api_secret,
             PASSPHRASE=passphrase,
-            IS_SANDBOX=trading_sandbox_mode(),
+            IS_SANDBOX=resolve_account_is_sandbox(account),
         )
 
     def _resolve_trade_action(self, trade_action: str, inst_type: str) -> Tuple[str, Optional[str], Optional[bool]]:

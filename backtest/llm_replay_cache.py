@@ -222,3 +222,104 @@ async def record_successful_llm_response(llm: Any, prompt: str, response: str) -
     cache_key, prompt_hash, fingerprint = LLMReplayCache.key_for(llm, prompt)
     await asyncio.to_thread(cache.put, cache_key, prompt_hash, fingerprint, response)
     return True
+
+
+def serialize_chat_request_key(
+    messages: Any,
+    *,
+    tools: Optional[Any] = None,
+    tool_choice: Optional[Any] = None,
+    response_format: Optional[Any] = None,
+) -> str:
+    return json.dumps(
+        {
+            "protocol": "chat_complete_v1",
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "response_format": response_format,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+
+
+async def call_llm_chat_with_replay(
+    llm: Any,
+    messages: Any,
+    *,
+    tools: Optional[Any] = None,
+    tool_choice: Optional[Any] = None,
+    response_format: Optional[Any] = None,
+) -> Tuple[Any, ReplayCallMetadata]:
+    """多轮 chat_complete 版本的录制/回放包装器。"""
+    from core.llm.base.base_llm import ChatCompletionResult
+
+    cache = get_active_replay_cache()
+    request_key_str = serialize_chat_request_key(
+        messages,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+    )
+    cache_key, prompt_hash, fingerprint = LLMReplayCache.key_for(llm, request_key_str)
+    if cache is not None and cache.mode == "replay":
+        cached = await asyncio.to_thread(cache.get, cache_key)
+        if cached is not None:
+            metadata = ReplayCallMetadata(cache_key, prompt_hash, fingerprint, True)
+            cache.record_call(metadata)
+            return ChatCompletionResult.from_cache_json(cached), metadata
+
+    raw = await asyncio.to_thread(
+        llm.chat_complete,
+        messages,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+    )
+    if isinstance(raw, ChatCompletionResult):
+        result = raw
+    elif isinstance(raw, dict):
+        result = ChatCompletionResult(
+            content=str(raw.get("content") or ""),
+            tool_calls=list(raw.get("tool_calls") or []),
+            reasoning_content=str(raw.get("reasoning_content") or ""),
+            usage=dict(raw.get("usage") or {}),
+            finish_reason=raw.get("finish_reason"),
+            raw_message=dict(raw.get("raw_message") or {}),
+            error=raw.get("error"),
+        )
+    else:
+        result = ChatCompletionResult(content=str(raw or ""))
+
+    if cache is not None and cache.mode == "replay" and not result.error:
+        await asyncio.to_thread(cache.put, cache_key, prompt_hash, fingerprint, result.to_cache_json())
+    metadata = ReplayCallMetadata(cache_key, prompt_hash, fingerprint, False)
+    if cache is not None:
+        cache.record_call(metadata)
+    return result, metadata
+
+
+async def record_successful_llm_chat_response(
+    llm: Any,
+    messages: Any,
+    result: Any,
+    *,
+    tools: Optional[Any] = None,
+    tool_choice: Optional[Any] = None,
+    response_format: Optional[Any] = None,
+) -> bool:
+    cache = get_active_replay_cache()
+    if cache is None or cache.mode != "record" or result is None or getattr(result, "error", None):
+        return False
+    request_key_str = serialize_chat_request_key(
+        messages,
+        tools=tools,
+        tool_choice=tool_choice,
+        response_format=response_format,
+    )
+    cache_key, prompt_hash, fingerprint = LLMReplayCache.key_for(llm, request_key_str)
+    serialized = result.to_cache_json() if hasattr(result, "to_cache_json") else json.dumps(result, ensure_ascii=False, default=str)
+    await asyncio.to_thread(cache.put, cache_key, prompt_hash, fingerprint, serialized)
+    return True

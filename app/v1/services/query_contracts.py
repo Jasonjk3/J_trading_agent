@@ -10,6 +10,17 @@ def trading_sandbox_mode():
     return value in {"true", "1"}
 
 
+def resolve_account_is_sandbox(account=None, *, fallback=None) -> bool:
+    """按交易所账户自身 is_sandbox 决定环境；未设置时回退至 fallback 或全局 TRADING_SANDBOX_MODE。"""
+    if account is not None:
+        raw = getattr(account, "is_sandbox", None)
+        if raw is not None:
+            return bool(raw)
+    if fallback is not None:
+        return bool(fallback)
+    return trading_sandbox_mode()
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 

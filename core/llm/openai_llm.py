@@ -11,7 +11,10 @@ from loguru import logger as runtime_logger
 
 from core.llm.base.base_llm import (
     BaseLLM,
+    ChatCompletionResult,
     chat_completion_diagnostics,
+    extract_chat_completion_content,
+    record_chat_completion_diagnostics,
     retry_with_backoff,
 )
 from core.llm.openai_compatible_url import normalize_chat_completions_url
@@ -25,8 +28,8 @@ class OpenAIGPTLLM(BaseLLM):
     api_key: str
     """OpenAI API密钥"""
     
-    model_name: str = "gpt-4o"
-    """模型名称，默认为gpt-4o，支持gpt-4o、gpt-4o-mini、gpt-4-turbo、gpt-3.5-turbo等"""
+    model_name: str
+    """模型名称（必填，不再默认 gpt-4o）；支持 gpt-4o、gpt-4o-mini、gpt-4-turbo、gpt-3.5-turbo 等"""
     
     api_url: str = "https://api.openai.com/v1/chat/completions"
     """OpenAI API URL，可自定义为代理地址"""
@@ -216,12 +219,15 @@ class OpenAIGPTLLM(BaseLLM):
                 )
                 
                 raise ValueError(error_msg)
-            runtime_logger.info(
-                "OpenAIGPTLLM 响应诊断: {}",
-                chat_completion_diagnostics(response_data, data),
-            )
+            diag = chat_completion_diagnostics(response_data, data)
+            runtime_logger.info("OpenAIGPTLLM 响应诊断: {}", diag)
             if "choices" in response_data and len(response_data["choices"]) > 0:
-                content = response_data["choices"][0]["message"]["content"]
+                content, reasoning = extract_chat_completion_content(response_data)
+                record_chat_completion_diagnostics(
+                    self,
+                    diag,
+                    reasoning_fallback=reasoning if not content.strip() else None,
+                )
                 
                 # 提取 usage 信息并记录追踪
                 usage = response_data.get("usage", {})
@@ -254,6 +260,55 @@ class OpenAIGPTLLM(BaseLLM):
             
             raise
     
+    def chat_complete(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        stop: Optional[List[str]] = None,
+        **kwargs: Any,
+    ) -> ChatCompletionResult:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        if self.organization:
+            headers["OpenAI-Organization"] = self.organization
+
+        data: Dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": self.temperature,
+        }
+        if self.max_completion_tokens is not None:
+            data["max_completion_tokens"] = self.max_completion_tokens
+        elif self.max_tokens is not None:
+            data["max_tokens"] = self.max_tokens
+        if stop:
+            data["stop"] = stop
+        if tools:
+            data["tools"] = tools
+            if tool_choice is not None:
+                data["tool_choice"] = tool_choice
+        if response_format:
+            data["response_format"] = response_format
+
+        from core.llm.base.base_llm import summarize_message_content_for_tracking
+        post_url = normalize_chat_completions_url(self.api_url)
+        prompt_summary = (
+            summarize_message_content_for_tracking(messages[-1].get("content"), max_len=4000)
+            if messages
+            else ""
+        )
+        return self._post_chat_completions(
+            post_url=post_url,
+            headers=headers,
+            payload=data,
+            prompt_for_tracking=prompt_summary,
+        )
+
     @property
     def _identifying_params(self) -> Mapping[str, Any]:
         """获取识别参数"""

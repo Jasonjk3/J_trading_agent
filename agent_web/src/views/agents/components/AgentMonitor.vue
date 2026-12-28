@@ -2,257 +2,1179 @@
   <div class="agent-monitor">
     <template v-if="!agent">
       <div class="empty-state">
-        <el-empty v-if="!loading" description="请选择一个Agent查看详情" />
-        <div v-else class="loading-wrap"><el-icon class="is-loading"><Loading /></el-icon> 加载中…</div>
+        <el-empty v-if="!loading" description="请选择一个 Agent 查看监控" />
+        <div v-else class="loading-wrap">
+          <el-icon class="is-loading"><Loading /></el-icon>
+          <span>正在加载交易台…</span>
+        </div>
       </div>
     </template>
 
     <template v-else>
-      <div class="monitor-header">
-        <div class="header-left">
-          <h2 class="agent-title">{{ agent.name }}</h2>
-          <el-tag :type="agent.status === 'running' ? 'success' : 'info'" size="small">
-            {{ agent.status === 'running' ? '运行中' : '已停止' }}
-          </el-tag>
-          <span class="header-meta">{{ exchangeLabel(agent.exchange) }}</span>
-          <span v-if="agent.status === 'running' && runningDuration" class="header-meta">
-            已运行 {{ runningDuration }}
+      <!-- 1. 紧凑单行指挥栏：Agent 切换 + 状态 + 视图切换 + 核心控制 -->
+      <header class="command-bar">
+        <div class="command-left">
+          <slot name="switcher">
+            <div class="standalone-title">
+              <span class="status-dot" :class="agent.status === 'running' ? 'is-running' : 'is-stopped'" />
+              <h2 class="agent-title">{{ agent.name }}</h2>
+            </div>
+          </slot>
+
+          <span
+            v-if="liveStatus?.environment || agent.exchangeEnvironment"
+            class="env-badge"
+            :class="(liveStatus?.environment || agent.exchangeEnvironment) === 'live' ? 'is-live' : 'is-sandbox'"
+          >
+            {{ (liveStatus?.environment || agent.exchangeEnvironment) === 'live' ? '实盘' : '模拟盘' }}
           </span>
+
+          <el-tooltip
+            v-if="isCioMode && isSniperMode"
+            content="V8 极简 4H+ 波段狙击：Maker 限价直挂 · 0 盘中 AI 干预 · 1 分钟哨兵 · 交易所原生 SL/TP1/TP2"
+            placement="bottom"
+          >
+            <span class="sniper-mode-pill">V8 极简狙击</span>
+          </el-tooltip>
+
+          <button
+            v-if="playbookBrief?.manual_lock"
+            type="button"
+            class="lock-mode-pill"
+            :class="{ 'is-breached': Boolean(playbookBrief.manual_lock_breached_at) }"
+            :title="playbookBrief.manual_lock_breached_at ? '主计划已触及证伪线熔断，点击前往处理' : '主计划已人工锁定，点击进入作战室管理'"
+            @click="workspaceView = 'warroom'"
+          >
+            {{ playbookBrief.manual_lock_breached_at ? '⚠ 证伪熔断' : '🔒 主计划已锁' }}
+          </button>
+
+          <div class="meta-breadcrumb">
+            <el-tooltip
+              v-if="agent.exchangeId"
+              :content="`交易所：${exchangeLabel(agent.exchange)} ｜ 账号：${agent.exchangeAccountName || '未命名账号'}${agent.exchangeApiKeyMasked ? ` ｜ Key: ${agent.exchangeApiKeyMasked}` : ''}${agent.exchangeReadOnly ? ' ｜ 只读' : ''}`"
+              placement="bottom"
+            >
+              <span class="meta-item meta-account">
+                {{ exchangeLabel(agent.exchange) }} · {{ agent.exchangeAccountName || '未命名账号' }}
+              </span>
+            </el-tooltip>
+            <span v-else class="meta-item meta-warn">未绑定交易所</span>
+            <template v-if="playbookBrief?.planner_model_name">
+              <span class="meta-sep">·</span>
+              <span class="meta-item meta-planner" :title="`主计划大脑模型：${playbookBrief.planner_model_name}`">
+                主脑 {{ playbookBrief.planner_model_name }}
+              </span>
+            </template>
+            <span v-if="liveStatus?.marginMode" class="meta-sep">·</span>
+            <span v-if="liveStatus?.marginMode" class="meta-item">
+              {{ liveStatus.marginMode === 'cross' ? '全仓' : '逐仓' }}
+            </span>
+            <span v-if="liveStatus?.executionMode" class="meta-sep">·</span>
+            <span v-if="liveStatus?.executionMode" class="meta-item">
+              {{ liveStatus.executionMode === 'live' ? '自动执行' : 'Shadow 演练' }}
+            </span>
+            <span v-if="agent.status === 'running' && runningDuration" class="meta-sep">·</span>
+            <span v-if="agent.status === 'running' && runningDuration" class="meta-item">
+              运行 {{ runningDuration }}
+            </span>
+            <template v-if="linkHealthPill">
+              <span class="meta-sep">·</span>
+              <el-tooltip :content="linkHealthPill.tooltip" placement="bottom">
+                <span class="health-pill" :class="`is-${linkHealthPill.level}`">
+                  <span class="health-dot" />
+                  {{ linkHealthPill.label }}
+                </span>
+              </el-tooltip>
+            </template>
+          </div>
         </div>
-        <div class="header-right">
-          <el-button :icon="Setting" @click="$emit('open-strategy')">策略配置</el-button>
+
+        <div class="command-right">
+          <!-- 内嵌主视图切换：作战交易台 / CIO 深度作战室 -->
+          <div v-if="isCioMode" class="segmented-tabs" role="tablist">
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ 'is-active': workspaceView === 'desk' }"
+              @click="workspaceView = 'desk'"
+            >
+              <span>作战交易台</span>
+              <span class="seg-count">{{ positionsList.length }}仓 · {{ activeOpenOrdersCount }}单</span>
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ 'is-active': workspaceView === 'warroom' }"
+              @click="workspaceView = 'warroom'"
+            >
+              <span>CIO 作战室</span>
+              <span v-if="playbookBrief" class="seg-count">
+                v{{ playbookBrief.version }} · {{ playbookBrief.action_plans?.length || 0 }}计划
+              </span>
+              <span v-if="imminentMacroEvent" class="seg-alert-dot" title="6小时内有高危宏观数据" />
+            </button>
+          </div>
+
+          <el-tooltip
+            v-if="unreadUrgentMissedItems.length || liveStatus?.lastError"
+            :content="unreadUrgentMissedItems.length ? `${unreadUrgentMissedItems.length} 条执行提醒待查看` : `调度告警：${liveStatus?.lastError}`"
+            placement="bottom"
+          >
+            <button
+              type="button"
+              class="alert-bell-btn"
+              :class="{ 'is-critical': missedSummary.criticalCount > 0 }"
+              @click="missedDrawerVisible = true"
+            >
+              <el-icon><Bell /></el-icon>
+              <span class="alert-bell-count">{{ unreadUrgentMissedItems.length || '!' }}</span>
+            </button>
+          </el-tooltip>
+
+          <el-tooltip content="刷新全部数据" placement="bottom">
+            <el-button
+              size="default"
+              :icon="Refresh"
+              :loading="refreshingAll"
+              circle
+              class="icon-btn"
+              @click="loadAllData"
+            />
+          </el-tooltip>
+          <el-button size="default" :icon="Setting" @click="$emit('open-strategy')">
+            策略配置
+          </el-button>
           <el-button
+            size="default"
             :type="agent.status === 'running' ? 'danger' : 'success'"
             :loading="toggleLoading"
+            class="primary-toggle-btn"
             @click="handleToggle"
           >
-            {{ agent.status === 'running' ? '停止' : '启动' }}
+            {{ agent.status === 'running' ? '停止运行' : '启动运行' }}
           </el-button>
+          <el-dropdown trigger="click" @command="handleMoreCommand">
+            <el-button size="default" :icon="MoreFilled" circle class="icon-btn" />
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="edit">编辑 Agent 信息</el-dropdown-item>
+                <el-dropdown-item command="create">新建 Agent</el-dropdown-item>
+                <el-dropdown-item
+                  v-if="agent.status === 'running'"
+                  command="emergency"
+                  divided
+                  class="dropdown-danger-item"
+                >
+                  急停并市价全平
+                </el-dropdown-item>
+                <el-dropdown-item
+                  command="delete"
+                  :disabled="agent.status === 'running'"
+                  divided
+                  class="dropdown-danger-item"
+                >
+                  删除当前 Agent
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
+      </header>
+
+      <!-- 仅保留最高危硬熔断告警（一般执行提醒已收敛至顶栏铃铛抽屉，不再挤压主视野） -->
+      <div v-if="liveStatus?.killSwitch" class="alert-stack">
+        <el-alert
+          title="风控 Kill Switch 已触发熔断，当前已禁止新开仓。"
+          type="error"
+          show-icon
+          :closable="false"
+        />
       </div>
 
-      <div class="metrics-panel">
-        <div class="metric-card">
-          <div class="metric-label">总收益</div>
-          <div class="metric-value" :class="pnlClass(agent.totalProfit)">
-            {{ formatMoney(agent.totalProfit) }}
+      <!-- 2. 极简 4 格核心 KPI 条（零重复、零空值、直出真实账本数据） -->
+      <section class="telemetry-strip">
+        <div class="tele-cell">
+          <div class="tele-label">
+            <span>{{ playbookBrief ? '总权益 / 战斗盘' : '累计总收益' }}</span>
+            <span v-if="playbookBrief && (playbookBrief.capital_plan.firewall_locked_usdt ?? 0) > 0" class="tele-tag">
+              锁仓 {{ formatMoney(playbookBrief.capital_plan.firewall_locked_usdt ?? 0) }} U
+            </span>
           </div>
-          <div class="metric-sub">累计</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">今日收益</div>
-          <div class="metric-value" :class="pnlClass(agent.todayProfit)">
-            {{ formatPercent(agent.todayProfit) }}
+          <div class="tele-main">
+            <template v-if="playbookBrief">
+              <span class="tele-val">{{ formatMoney(playbookBrief.capital_plan.current_equity_usdt) }}</span>
+              <span class="tele-slash">/</span>
+              <span class="tele-sub-val">{{ formatMoney(playbookBrief.capital_plan.combat_capital_usdt || playbookBrief.capital_plan.available_balance_usdt) }}</span>
+              <span class="tele-unit">U</span>
+            </template>
+            <template v-else>
+              <span class="tele-val" :class="pnlClass(agent.totalProfit)">{{ formatMoney(agent.totalProfit) }}</span>
+              <span class="tele-unit">USDT</span>
+            </template>
           </div>
-          <div class="metric-sub">对比昨日</div>
+          <div class="tele-foot">
+            <template v-if="playbookBrief">
+              可用 {{ formatMoney(playbookBrief.capital_plan.available_balance_usdt) }} U
+              <span class="tele-dot">·</span>
+              可部署保证金 {{ formatMoney(playbookBrief.capital_plan.deployable_margin_usdt) }} U
+            </template>
+            <template v-else>
+              今日 <span :class="pnlClass(agent.todayProfit)">{{ formatPercent(agent.todayProfit) }}</span>
+            </template>
+          </div>
         </div>
-        <div class="metric-card">
-          <div class="metric-label">胜率</div>
-          <div class="metric-value">{{ agent.winRate ?? '-' }}%</div>
-          <div class="metric-sub">共 {{ agent.totalTrades ?? 0 }} 笔</div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-label">持仓数</div>
-          <div class="metric-value">{{ positionsList.length }}</div>
-          <div class="metric-sub">当前</div>
-        </div>
-      </div>
 
-      <div class="monitor-layout">
-        <div class="left-panel">
-          <div class="page-card chart-card">
-            <div class="card-header">
-              <div class="chart-header-left">
-                <h3 class="block-title">持仓浮盈</h3>
-                <span v-if="latestUnrealized" class="chart-latest" :class="pnlClass(latestUnrealized.pnl)">
-                  {{ formatSignedMoney(latestUnrealized.pnl) }}
-                  <span class="chart-latest-rate">({{ formatPercent(latestUnrealized.rate) }})</span>
-                </span>
-              </div>
-              <div class="time-filter">
-                <el-radio-group v-model="profitPeriod" size="small" @change="onProfitPeriodChange">
-                  <el-radio-button value="1d">昨天</el-radio-button>
-                  <el-radio-button value="7d">近 7 天</el-radio-button>
-                  <el-radio-button value="30d">近 30 天</el-radio-button>
-                </el-radio-group>
-                <el-date-picker
-                  v-model="profitDateRange"
-                  type="daterange"
-                  size="small"
-                  range-separator="至"
-                  start-placeholder="开始日期"
-                  end-placeholder="结束日期"
-                  format="YYYY-MM-DD"
-                  value-format="YYYY-MM-DD"
-                  :clearable="true"
-                  @change="onProfitDateRangeChange"
+        <div class="tele-cell" :class="{ 'is-clickable': isCioMode }" @click="isCioMode && (workspaceView = 'warroom')">
+          <template v-if="playbookBrief">
+            <div class="tele-label">
+              <span>目标进度 · {{ playbookBrief.capital_plan.goal_stage_label || '累积期' }}</span>
+              <span class="tele-pct">{{ Number(playbookBrief.capital_plan.goal_progress_pct || 0).toFixed(1) }}%</span>
+            </div>
+            <div class="tele-progress-wrap">
+              <div class="tele-progress-track">
+                <div
+                  class="tele-progress-fill"
+                  :style="{ width: `${Math.max(2, Math.min(100, Number(playbookBrief.capital_plan.goal_progress_pct || 0)))}%` }"
                 />
               </div>
             </div>
-            <div ref="chartRef" class="chart-wrap"></div>
-          </div>
-          <div class="page-card tabs-card">
-            <el-tabs v-model="leftTab" class="panel-tabs">
-              <el-tab-pane label="当前持仓" name="positions">
-                <div class="table-wrap small">
-                  <el-table
-                    v-loading="positionsLoading"
-                    :data="positionsList"
-                    class="data-table compact-table"
-                    header-cell-class-name="table-header"
-                    table-layout="auto"
-                  >
-                    <el-table-column prop="symbol" label="交易对" min-width="100" />
-                    <el-table-column prop="side" label="方向" min-width="80" align="center">
-                      <template #default="{ row }">
-                        <el-tag :type="row.side === 'long' ? 'success' : 'danger'" size="small">
-                          {{ row.side === 'long' ? '多' : '空' }}
-                        </el-tag>
-                      </template>
-                    </el-table-column>
-                    <el-table-column prop="quantity" label="数量" min-width="100" align="right">
-                      <template #default="{ row }">{{ formatNum(row.quantity) }}</template>
-                    </el-table-column>
-                    <el-table-column prop="notional" label="市值" min-width="100" align="right">
-                      <template #default="{ row }">{{ formatMoney(row.notional) }}</template>
-                    </el-table-column>
-                    <el-table-column prop="unrealizedPnl" label="未实现盈亏" min-width="120" align="right">
-                      <template #default="{ row }">
-                        <span :class="pnlClass(row.unrealizedPnl)">{{ formatMoney(row.unrealizedPnl) }}</span>
-                      </template>
-                    </el-table-column>
-                  </el-table>
-                </div>
-              </el-tab-pane>
-              <el-tab-pane label="当前委托" name="orders">
-                <div class="table-wrap small">
-                  <el-table
-                    v-loading="ordersLoading"
-                    :data="ordersList"
-                    class="data-table compact-table"
-                    header-cell-class-name="table-header"
-                    table-layout="auto"
-                  >
-                    <el-table-column prop="symbol" label="交易对" min-width="100" />
-                    <el-table-column prop="side" label="方向" min-width="80" align="center">
-                      <template #default="{ row }">
-                        <el-tag :type="row.side === 'buy' ? 'success' : 'danger'" size="small">
-                          {{ row.side === 'buy' ? '买' : '卖' }}
-                        </el-tag>
-                      </template>
-                    </el-table-column>
-                    <el-table-column prop="type" label="类型" min-width="80" align="center">
-                      <template #default="{ row }">{{ row.type === 'market' ? '市价' : '限价' }}</template>
-                    </el-table-column>
-                    <el-table-column prop="quantity" label="数量" min-width="100" align="right">
-                      <template #default="{ row }">{{ formatNum(row.quantity) }}</template>
-                    </el-table-column>
-                    <el-table-column prop="status" label="状态" min-width="90" align="center">
-                      <template #default="{ row }">{{ orderStatusLabel(row.status) }}</template>
-                    </el-table-column>
-                    <el-table-column prop="createdAt" label="时间" min-width="140" align="right">
-                      <template #default="{ row }">{{ formatDate(row.createdAt) }}</template>
-                    </el-table-column>
-                  </el-table>
-                </div>
-              </el-tab-pane>
-            </el-tabs>
-          </div>
+            <div class="tele-foot">
+              <span :class="pnlClass(String(playbookBrief.capital_plan.current_profit_usdt))">
+                {{ formatSignedMoney(playbookBrief.capital_plan.current_profit_usdt) }}
+              </span>
+              / {{ formatMoney(playbookBrief.capital_plan.target_profit_usdt) }} U
+              <span class="tele-dot">·</span>
+              浮盈 <span :class="pnlClass(liveUnrealizedPnl)">{{ formatSignedMoney(liveUnrealizedPnl) }} U</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="tele-label">当前实时浮盈</div>
+            <div class="tele-main">
+              <span class="tele-val" :class="pnlClass(liveUnrealizedPnl)">
+                {{ formatSignedMoney(liveUnrealizedPnl) }}
+              </span>
+              <span class="tele-unit">USDT</span>
+            </div>
+            <div class="tele-foot">
+              <template v-if="latestCumulative">
+                累计盈亏 <span :class="pnlClass(latestCumulative.cumulative)">{{ formatSignedMoney(latestCumulative.cumulative) }} U ({{ formatPercent(latestCumulative.cumulativeRate) }})</span>
+              </template>
+              <template v-else>等待净值采样</template>
+            </div>
+          </template>
         </div>
 
-        <div class="right-panel">
-          <div class="page-card operations-card">
-            <div class="card-header-vertical">
-              <div class="card-header-row">
-                <h3 class="block-title">操作记录</h3>
-                <el-radio-group v-model="operationsPeriod" size="small" @change="onOperationsPeriodChange">
-                  <el-radio-button value="1d">昨天</el-radio-button>
-                  <el-radio-button value="7d">7天</el-radio-button>
-                  <el-radio-button value="30d">30天</el-radio-button>
-                </el-radio-group>
-              </div>
-              <el-date-picker
-                v-model="operationsDateRange"
-                type="daterange"
-                size="small"
-                range-separator="至"
-                start-placeholder="开始"
-                end-placeholder="结束"
-                format="MM-DD"
-                value-format="YYYY-MM-DD"
-                :clearable="true"
-                class="ops-date-picker"
-                @change="onOperationsDateRangeChange"
-              />
+        <div class="tele-cell" :class="{ 'is-clickable': isCioMode }" @click="isCioMode && (workspaceView = 'warroom')">
+          <template v-if="playbookBrief && isSniperMode">
+            <div class="tele-label">
+              <span>V8 狙击引擎 · 1D 气候</span>
+              <span
+                class="tele-bias-pill"
+                :class="`is-${playbookBrief.strategic_view?.bias || 'neutral'}`"
+              >
+                {{ biasLabel(playbookBrief.strategic_view?.bias) }}
+              </span>
             </div>
-            <div v-loading="operationsLoading" class="operations-feed">
-              <template v-if="operationsList.length">
-                <div
-                  v-for="op in operationsList"
-                  :key="op.id"
-                  class="operation-card"
+            <div class="tele-main">
+              <span class="tele-val">{{ playbookBrief.capital_plan.max_single_trade_risk_pct.toFixed(1) }}%</span>
+              <span class="tele-unit">风险</span>
+              <template v-if="playbookBrief.strategic_view?.falsification_price">
+                <span class="tele-slash">·</span>
+                <span class="tele-sub-val tele-falsif">证伪 {{ formatDynamicPrice(playbookBrief.strategic_view.falsification_price) }}</span>
+              </template>
+            </div>
+            <div class="tele-foot">
+              回撤 {{ playbookBrief.capital_plan.drawdown_pct.toFixed(2) }}%
+              <span class="tele-dot">·</span>
+              留存 {{ playbookBrief.capital_plan.cash_reserve_pct.toFixed(0) }}%
+              <template v-if="playbookBrief.next_tactical_review_at">
+                <span class="tele-dot">·</span>
+                下次复核 {{ formatShortClock(playbookBrief.next_tactical_review_at) }}
+              </template>
+            </div>
+          </template>
+          <template v-else-if="playbookBrief">
+            <div class="tele-label">风控红线</div>
+            <div class="tele-main">
+              <span class="tele-val">{{ playbookBrief.capital_plan.max_single_trade_risk_pct.toFixed(2) }}%</span>
+              <span class="tele-unit">单笔风险</span>
+            </div>
+            <div class="tele-foot">
+              留存 {{ playbookBrief.capital_plan.cash_reserve_pct.toFixed(0) }}%
+              <span class="tele-dot">·</span>
+              回撤 {{ playbookBrief.capital_plan.drawdown_pct.toFixed(2) }}%
+            </div>
+          </template>
+          <template v-else>
+            <div class="tele-label">交易标的</div>
+            <div class="tele-main">
+              <span class="tele-val">{{ agentSymbols.length }}</span>
+              <span class="tele-unit">个</span>
+            </div>
+            <div class="tele-foot">{{ agentSymbols.slice(0, 3).join(' · ') || '-' }}</div>
+          </template>
+        </div>
+
+        <div class="tele-cell is-clickable" @click="jumpToDeskTab(positionsList.length ? 'positions' : 'history')">
+          <div class="tele-label">
+            <span>实盘持仓与战绩</span>
+            <span v-if="liveStatus?.skippedTicksCount" class="tele-skip-note">
+              0-Token {{ liveStatus.skippedTicksCount }}次
+            </span>
+          </div>
+          <div class="tele-main">
+            <span class="tele-val">{{ positionsList.length }}</span>
+            <span class="tele-unit">持仓</span>
+            <template v-if="activeOpenOrdersCount > 0">
+              <span class="tele-slash">/</span>
+              <span class="tele-val text-warn">{{ activeOpenOrdersCount }}</span>
+              <span class="tele-unit">挂单</span>
+            </template>
+          </div>
+          <div class="tele-foot">
+            <template v-if="positionHistoryLoaded && filteredPosHistoryStats.total > 0">
+              {{ filteredPosHistoryStats.total }} 笔已结 · 胜率 <b>{{ filteredPosHistoryStats.winRate }}%</b> ({{ filteredPosHistoryStats.winCount }}/{{ filteredPosHistoryStats.lossCount }})
+            </template>
+            <template v-else>
+              累计 {{ agent.totalTrades ?? ordersList.length }} 笔 · 胜率 {{ agent.winRate ?? '-' }}%
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3A. 视图一：作战交易台（主屏：交互K线+技术指标+AI点位叠加 ｜ 右侧：行动计划+操作记录 ｜ 底部：持仓/委托/历史/收益/日历） -->
+      <div v-show="workspaceView === 'desk' || !isCioMode" class="terminal-workspace">
+        <div class="cockpit-grid">
+          <!-- 左主区：专业实时 K 线与常用技术指标图（含 CIO 行动计划/挂单/持仓点位叠加） -->
+          <div class="cockpit-chart-col">
+            <AgentKlineChart
+              ref="klineChartRef"
+              v-model="activeChartSymbol"
+              :symbols="agentSymbols"
+              :playbook="playbookBrief"
+              :positions="positionsList"
+              :orders="ordersList"
+              :focused-plan-id="focusedPlanId"
+              inst-type="SWAP"
+              :environment="agentMarketEnvironment"
+              @price-updated="onChartPriceUpdated"
+            />
+          </div>
+
+          <!-- 右战术指令舱：高危宏观预警 + CIO 快捷控制 + 行动计划卡片/操作记录 -->
+          <aside class="cockpit-side-col">
+            <div
+              v-if="imminentMacroEvent"
+              class="macro-urgent-banner"
+              @click="macroDrawerVisible = true"
+            >
+              <div class="mub-left">
+                <span class="mub-tag">高危事件</span>
+                <span class="mub-title">{{ imminentMacroEvent.title }}</span>
+              </div>
+              <span class="mub-time">{{ imminentMacroCountdown }}</span>
+            </div>
+
+            <div class="surface-card tactical-dock">
+              <!-- CIO 快捷态栏 -->
+              <div v-if="isCioMode" class="tactical-cio-bar">
+                <div class="tcb-left">
+                  <span class="tcb-title">CIO 指挥舱</span>
+                  <span v-if="playbookBrief" class="version-pill">v{{ playbookBrief.version }}</span>
+                  <span
+                    v-if="playbookBrief?.strategic_view?.bias"
+                    class="bias-pill"
+                    :class="`is-${playbookBrief.strategic_view.bias}`"
+                  >
+                    {{ biasLabel(playbookBrief.strategic_view.bias) }}
+                  </span>
+                  <span v-if="isSniperMode" class="maker-mini-pill">Maker直挂</span>
+                </div>
+                <div class="tcb-actions">
+                  <el-tooltip v-if="isSniperMode" content="手工编排或导入 JSON 主计划" placement="top">
+                    <el-button
+                      size="small"
+                      type="success"
+                      plain
+                      class="compact-act-btn"
+                      @click="warRoomRef?.openManualDrawer()"
+                    >
+                      编排计划
+                    </el-button>
+                  </el-tooltip>
+                  <el-tooltip :content="isSniperMode ? '立即唤醒主脑重新评估 4H+ 狙击计划' : '短期战术重估'" placement="top">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      plain
+                      :loading="warRoomReplanning"
+                      class="compact-act-btn"
+                      @click="triggerQuickReplan('tactical')"
+                    >
+                      {{ isSniperMode ? '重估' : '战术重估' }}
+                    </el-button>
+                  </el-tooltip>
+                  <el-tooltip content="新增零 Token 条件唤醒哨兵" placement="top">
+                    <el-button
+                      size="small"
+                      plain
+                      class="compact-act-btn"
+                      @click="warRoomRef?.openTriggerDialog(activeChartSymbol)"
+                    >
+                      +哨兵
+                    </el-button>
+                  </el-tooltip>
+                  <el-tooltip v-if="!isSniperMode" content="下达投委会指令" placement="top">
+                    <el-button
+                      size="small"
+                      plain
+                      class="compact-act-btn"
+                      @click="warRoomRef?.openDirectiveDialog()"
+                    >
+                      下指令
+                    </el-button>
+                  </el-tooltip>
+                </div>
+              </div>
+
+              <!-- 右侧 Tab 切换：行动计划 / 操作记录 -->
+              <div class="rail-tab-bar">
+                <button
+                  v-if="isCioMode"
+                  type="button"
+                  class="rail-tab-btn"
+                  :class="{ 'is-active': rightRailTab === 'plans' }"
+                  @click="rightRailTab = 'plans'"
                 >
-                  <div class="op-time">{{ formatDate(op.createdAt) }}</div>
-                  <div class="op-body">
-                    <div class="op-field">
-                      <span class="op-label">分析：</span>
-                      <span class="op-value">{{ op.reason?.trim() || '—' }}</span>
-                    </div>
-                    <div class="op-field">
-                      <span class="op-label">操作：</span>
-                      <span class="op-action-detail">
-                        <span class="op-action-segments">
-                          <span class="op-seg">{{ operationTypeLabel(op.type) }}</span>
-                          <span v-if="op.symbol" class="op-seg">{{ op.symbol }}</span>
-                          <span v-if="op.side" class="op-seg">{{ op.side === 'buy' ? '买' : '卖' }}</span>
-                          <span v-if="op.quantity" class="op-seg">数量 {{ formatNum(op.quantity) }}</span>
-                          <span v-if="op.price" class="op-seg">价格 {{ op.price }}</span>
-                        </span>
-                        <span v-if="op.result" class="op-result" :class="'op-result--' + op.result">
-                          结果：{{ op.result === 'success' ? '成功' : op.result === 'partial' ? '部分成交' : '失败' }}
-                        </span>
-                      </span>
-                    </div>
+                  行动计划
+                  <span class="rail-tab-count">{{ playbookBrief?.action_plans?.length || 0 }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="rail-tab-btn"
+                  :class="{ 'is-active': rightRailTab === 'operations' || !isCioMode }"
+                  @click="rightRailTab = 'operations'"
+                >
+                  操作记录
+                  <span class="rail-tab-count">{{ operationsList.length }}</span>
+                </button>
+                <button
+                  v-if="isCioMode"
+                  type="button"
+                  class="rail-warroom-link"
+                  @click="workspaceView = 'warroom'"
+                >
+                  完整研判 →
+                </button>
+              </div>
+
+              <!-- Tab A: 行动计划置顶（首屏直达核心点位） + 下方单行紧凑哨兵列表 -->
+              <div v-if="isCioMode && rightRailTab === 'plans'" class="rail-scroll-body">
+                <div
+                  v-if="playbookBrief?.manual_lock_breached_at"
+                  class="rail-breach-alert"
+                  @click="workspaceView = 'warroom'"
+                >
+                  ⚠ 主计划证伪熔断：{{ playbookBrief.manual_lock_breach_reason || '价格已击穿证伪线，点击处理' }}
+                </div>
+                <div v-if="playbookBrief?.tactical_view?.summary" class="tactical-oneliner">
+                  <span class="to-tag">{{ regimeLabel(playbookBrief.tactical_view.regime) }}</span>
+                  <span class="to-text">{{ playbookBrief.tactical_view.summary }}</span>
+                </div>
+
+                <!-- 核心行动计划永远排在第一屏最上方 -->
+                <div v-if="playbookBrief?.action_plans?.length" class="rail-plans-list">
+                  <ActionPlanCard
+                    v-for="plan in playbookBrief.action_plans"
+                    :key="plan.plan_id"
+                    :plan="plan"
+                    :current-price="resolveLivePrice(plan.symbol)"
+                    :playbook-as-of="playbookBrief.as_of"
+                    :compact="true"
+                    :clickable="true"
+                    :focused="focusedPlanId === plan.plan_id"
+                    :missed-notice="getPlanMissedNotice(plan.plan_id)"
+                    @focus="handleFocusPlanOnChart"
+                    @action="handleQuickPlanAction"
+                  />
+                </div>
+                <div v-else class="rail-empty">
+                  <el-empty
+                    :description="
+                      playbookBrief
+                        ? activeWakeupTriggers.length
+                          ? '当前空仓观望，唤醒哨兵正在盯盘待命'
+                          : '当前空仓观望，暂无待触发行动计划'
+                        : '尚未制定 CIO 作战计划'
+                    "
+                    :image-size="40"
+                  />
+                  <el-button
+                    v-if="!playbookBrief"
+                    size="small"
+                    type="primary"
+                    plain
+                    :loading="warRoomReplanning"
+                    @click="triggerQuickReplan('strategic')"
+                  >
+                    立即制定首版计划
+                  </el-button>
+                </div>
+
+                <!-- 唤醒哨兵收在计划下方，压缩为单行高密度条目 -->
+                <div v-if="railWakeupTriggers.length" class="rail-sentinels-box">
+                  <div class="rsb-head">
+                    <span class="rsb-title">
+                      唤醒哨兵 ({{ activeWakeupTriggers.length }} 守望<template v-if="recentTriggeredWakeups.length"> · {{ recentTriggeredWakeups.length }} 已唤醒</template>)
+                    </span>
                   </div>
-                  <div v-if="op.chainOfThought?.length" class="op-cot-wrap">
-                    <el-collapse>
-                      <el-collapse-item title="思维链详情" name="cot">
-                        <div class="chain-of-thought">
-                          <div
-                            v-for="step in op.chainOfThought"
-                            :key="step.step"
-                            class="cot-step"
-                          >
-                            <span class="cot-step-num">步骤 {{ step.step }}</span>
-                            <p class="cot-thought">{{ step.thought }}</p>
-                            <p v-if="step.conclusion" class="cot-conclusion">结论：{{ step.conclusion }}</p>
-                          </div>
-                        </div>
-                      </el-collapse-item>
-                    </el-collapse>
+                  <div
+                    v-for="wt in railWakeupTriggers"
+                    :key="wt.trigger_id"
+                    class="rsb-compact-row"
+                    :class="[`is-${wt.status}`, { 'is-clickable': Boolean(wt.symbol) }]"
+                    :title="wt.label"
+                    @click="wt.symbol && focusSymbolOnChart(wt.symbol)"
+                  >
+                    <span class="rsb-badge" :class="`is-${wt.status}`">
+                      {{ railSentinelStatusText(wt) }}
+                    </span>
+                    <span class="rsb-compact-text">
+                      <strong v-if="wt.symbol">{{ wt.symbol }}</strong>
+                      {{ railSentinelProgressHint(wt)?.text || wt.label }}
+                    </span>
+                    <button
+                      type="button"
+                      class="rsb-close-btn"
+                      :title="wt.status === 'triggered' ? '移除记录' : '取消该哨兵'"
+                      @click.stop="warRoomRef?.handleCancelTrigger(wt.trigger_id)"
+                    >
+                      ×
+                    </button>
                   </div>
                 </div>
+              </div>
+
+              <!-- Tab B: 实时操作记录 -->
+              <div v-else class="rail-scroll-body">
+                <div class="ops-period-row">
+                  <span class="ops-period-label">执行动态</span>
+                  <el-radio-group v-model="operationsPeriod" size="small" @change="onOperationsPeriodChange">
+                    <el-radio-button value="1d">1天</el-radio-button>
+                    <el-radio-button value="7d">7天</el-radio-button>
+                    <el-radio-button value="30d">30天</el-radio-button>
+                  </el-radio-group>
+                </div>
+
+                <div v-loading="operationsLoading" class="ops-timeline">
+                  <template v-if="operationsList.length">
+                    <div v-for="op in operationsList" :key="op.id" class="op-item">
+                      <div class="op-item-top">
+                        <div class="op-action-line">
+                          <span class="op-type-badge" :class="`is-${op.type}`">
+                            {{ operationTypeLabel(op.type) }}
+                          </span>
+                          <span v-if="op.symbol" class="op-symbol">{{ op.symbol }}</span>
+                          <span v-if="op.quantity" class="op-qty">{{ formatCompactNum(op.quantity) }}</span>
+                          <span v-if="op.price" class="op-price">@ {{ formatCompactNum(op.price) }}</span>
+                        </div>
+                        <span class="op-time">{{ formatDate(op.createdAt) }}</span>
+                      </div>
+
+                      <p v-if="op.reason?.trim()" class="op-reason">{{ op.reason.trim() }}</p>
+
+                      <div class="op-item-foot">
+                        <span v-if="op.result" class="op-result-pill" :class="`is-${op.result}`">
+                          {{ op.result === 'success' ? '成功' : op.result === 'partial' ? '部分成交' : '失败' }}
+                        </span>
+                        <el-collapse v-if="op.chainOfThought?.length" class="op-cot-collapse">
+                          <el-collapse-item title="思维链" name="cot">
+                            <div class="cot-list">
+                              <div v-for="step in op.chainOfThought" :key="step.step" class="cot-step">
+                                <span class="cot-step-num">Step {{ step.step }}</span>
+                                <p class="cot-thought">{{ step.thought }}</p>
+                                <p v-if="step.conclusion" class="cot-conclusion">{{ step.conclusion }}</p>
+                              </div>
+                            </div>
+                          </el-collapse-item>
+                        </el-collapse>
+                      </div>
+                    </div>
+                  </template>
+                  <el-empty v-else description="暂无操作记录" :image-size="48" />
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <!-- 底部全宽执行面板（持仓 / 委托 / 历史仓位 / 浮盈曲线 / 宏观日历） -->
+        <section class="surface-card bottom-execution-dock">
+          <el-tabs v-model="dockTab" class="clean-tabs">
+            <el-tab-pane name="positions">
+              <template #label>
+                <span class="tab-label-wrap">
+                  当前持仓
+                  <span class="tab-badge" :class="{ 'is-accent': positionsList.length > 0 }">
+                    {{ positionsList.length }}
+                  </span>
+                </span>
               </template>
-              <el-empty v-else description="暂无操作记录" :image-size="64" />
+              <div class="table-wrap">
+                <el-table
+                  v-loading="positionsLoading"
+                  :data="positionsList"
+                  class="desk-table"
+                  header-cell-class-name="desk-table-header"
+                  table-layout="auto"
+                  empty-text="当前无持仓"
+                >
+                  <el-table-column prop="symbol" label="交易对" min-width="116">
+                    <template #default="{ row }">
+                      <div class="symbol-cell is-clickable" @click="focusSymbolOnChart(row.symbol)">
+                        <span class="symbol-name">{{ row.symbol }}</span>
+                        <span v-if="row.leverage" class="mini-chip mini-chip--lev">{{ row.leverage }}x</span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="side" label="方向" width="66" align="center">
+                    <template #default="{ row }">
+                      <span class="dir-pill" :class="row.side === 'long' ? 'is-long' : 'is-short'">
+                        {{ row.side === 'long' ? '多' : '空' }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="quantity" label="数量" min-width="86" align="right">
+                    <template #default="{ row }">
+                      <span class="num-text">{{ formatCompactNum(row.quantity) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="成本价 / 现价" min-width="126" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="num-text">{{ formatCompactNum(row.avgPrice ?? row.costPrice) }}</span>
+                        <span v-if="row.markPrice" class="sub-num">现 {{ formatCompactNum(row.markPrice) }}</span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="notional" label="仓位价值" min-width="96" align="right">
+                    <template #default="{ row }">
+                      <span class="num-text">{{ formatMoney(row.notional) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="止损 / 止盈" min-width="120" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span :class="row.stopLossPrice ? 'tpsl-sl' : 'text-muted'">
+                          损 {{ row.stopLossPrice ? formatCompactNum(row.stopLossPrice) : '未设' }}
+                        </span>
+                        <span v-if="row.takeProfitPrice" class="tpsl-tp">
+                          盈 {{ formatCompactNum(row.takeProfitPrice) }}
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="unrealizedPnl" label="未实现盈亏" min-width="120" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="num-text num-bold" :class="pnlClass(row.unrealizedPnl)">
+                          {{ formatSignedMoney(row.unrealizedPnl) }}
+                        </span>
+                        <span
+                          v-if="row.unrealizedPnlRatio !== undefined && row.unrealizedPnlRatio !== null && row.unrealizedPnlRatio !== ''"
+                          class="sub-num"
+                          :class="pnlClass(row.unrealizedPnl)"
+                        >
+                          {{ formatPercent(Number(row.unrealizedPnlRatio) * 100) }}
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="操作" width="128" fixed="right" align="right">
+                    <template #default="{ row }">
+                      <el-button
+                        type="warning"
+                        link
+                        size="small"
+                        :loading="closingPositionKey === `${row.symbol}:${row.side}:0.5`"
+                        @click="handleClosePosition(row, 0.5)"
+                      >
+                        平半仓
+                      </el-button>
+                      <el-button
+                        type="danger"
+                        link
+                        size="small"
+                        :loading="closingPositionKey === `${row.symbol}:${row.side}:1`"
+                        @click="handleClosePosition(row, 1)"
+                      >
+                        全平
+                      </el-button>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
+            </el-tab-pane>
+
+            <el-tab-pane name="history">
+              <template #label>
+                <span class="tab-label-wrap">
+                  历史仓位与委托
+                  <span v-if="positionHistoryLoaded" class="tab-badge">
+                    {{ positionHistoryList.length }}
+                  </span>
+                </span>
+              </template>
+
+              <div class="sub-filter-bar">
+                <div class="sub-filter-left">
+                  <el-radio-group v-model="historySubTab" size="small">
+                    <el-radio-button value="positions">历史仓位 {{ positionHistoryList.length }}</el-radio-button>
+                    <el-radio-button value="orders">委托流水 {{ ordersList.length }}</el-radio-button>
+                  </el-radio-group>
+
+                  <template v-if="historySubTab === 'positions'">
+                    <el-radio-group v-model="posHistorySideFilter" size="small">
+                      <el-radio-button value="all">全部</el-radio-button>
+                      <el-radio-button value="long">多</el-radio-button>
+                      <el-radio-button value="short">空</el-radio-button>
+                    </el-radio-group>
+                    <el-radio-group v-model="posHistoryPnlFilter" size="small">
+                      <el-radio-button value="all">全部盈亏</el-radio-button>
+                      <el-radio-button value="win">盈利</el-radio-button>
+                      <el-radio-button value="loss">亏损</el-radio-button>
+                    </el-radio-group>
+                    <el-checkbox
+                      v-model="posHistoryOnlyAgentSymbols"
+                      size="small"
+                      @change="fetchPositionHistory"
+                    >
+                      仅本 Agent 标的
+                    </el-checkbox>
+                    <el-tooltip
+                      :content="
+                        posHistoryAgentStartedAt
+                          ? `仅展示开启 Agent（${formatDate(posHistoryAgentStartedAt)}）之后时间线的历史仓位`
+                          : '仅展示开启 Agent 之后时间线的历史仓位（当前 Agent 尚未开启）'
+                      "
+                      placement="top"
+                    >
+                      <el-checkbox
+                        v-model="posHistoryOnlyAfterAgentStart"
+                        size="small"
+                        @change="fetchPositionHistory"
+                      >
+                        仅开启后
+                      </el-checkbox>
+                    </el-tooltip>
+                  </template>
+                  <template v-else>
+                    <el-radio-group v-model="orderStatusFilter" size="small">
+                      <el-radio-button value="all">全部 {{ orderStatusCounts.all }}</el-radio-button>
+                      <el-radio-button value="open">活动 {{ orderStatusCounts.open }}</el-radio-button>
+                      <el-radio-button value="filled">已成交 {{ orderStatusCounts.filled }}</el-radio-button>
+                      <el-radio-button value="cancelled">已撤销 {{ orderStatusCounts.cancelled }}</el-radio-button>
+                    </el-radio-group>
+                  </template>
+                </div>
+
+                <div v-if="historySubTab === 'positions'" class="sub-filter-right history-stats-line">
+                  <span>共 <strong>{{ filteredPosHistoryStats.total }}</strong> 笔</span>
+                  <span>胜率 <strong>{{ filteredPosHistoryStats.winRate }}%</strong> ({{ filteredPosHistoryStats.winCount }}/{{ filteredPosHistoryStats.lossCount }})</span>
+                  <span>
+                    净盈亏
+                    <strong :class="pnlClass(String(filteredPosHistoryStats.totalPnl))">
+                      {{ formatSignedMoney(filteredPosHistoryStats.totalPnl) }}
+                    </strong>
+                  </span>
+                  <el-button size="small" link type="primary" :loading="positionHistoryLoading" @click="fetchPositionHistory">
+                    刷新
+                  </el-button>
+                </div>
+                <div v-else class="sub-filter-right">
+                  <span v-if="activeOpenOrdersCount > 0" class="muted-tip">
+                    {{ activeOpenOrdersCount }} 笔可撤
+                  </span>
+                  <el-button
+                    v-if="activeOpenOrdersCount > 0"
+                    type="danger"
+                    size="small"
+                    plain
+                    :loading="cancellingAllOrders"
+                    @click="handleCancelAllOrders"
+                  >
+                    一键全撤
+                  </el-button>
+                </div>
+              </div>
+
+              <div v-if="historySubTab === 'positions'" class="table-wrap">
+                <el-table
+                  v-loading="positionHistoryLoading"
+                  :data="filteredPositionHistory"
+                  class="desk-table"
+                  header-cell-class-name="desk-table-header"
+                  table-layout="auto"
+                  :empty-text="posHistoryEmptyText"
+                >
+                  <el-table-column prop="symbol" label="交易对" min-width="120">
+                    <template #default="{ row }">
+                      <div class="symbol-cell">
+                        <span class="symbol-name">{{ row.symbol }}</span>
+                        <span v-if="row.leverage" class="mini-chip mini-chip--lev">{{ row.leverage }}x</span>
+                        <span v-if="row.marginMode" class="mini-chip mini-chip--neutral">
+                          {{ row.marginMode === 'isolated' ? '逐仓' : '全仓' }}
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="side" label="方向" width="66" align="center">
+                    <template #default="{ row }">
+                      <span class="dir-pill" :class="row.side === 'long' ? 'is-long' : 'is-short'">
+                        {{ row.side === 'long' ? '多' : '空' }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="quantity" label="数量" min-width="86" align="right">
+                    <template #default="{ row }">
+                      <span class="num-text">{{ formatCompactNum(row.quantity) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="开仓 / 平仓均价" min-width="122" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="num-text">开 {{ formatCompactNum(row.openAvgPrice) }}</span>
+                        <span class="sub-num">平 {{ formatCompactNum(row.closeAvgPrice) }}</span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="已实现盈亏" min-width="132" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="num-text num-bold" :class="pnlClass(String(row.realizedPnl))">
+                          {{ formatSignedMoney(row.realizedPnl) }}
+                          <template v-if="row.pnlRatio !== null && row.pnlRatio !== undefined && row.pnlRatio !== ''">
+                            ({{ formatPercent(Number(row.pnlRatio) * 100) }})
+                          </template>
+                        </span>
+                        <span v-if="row.fee || row.fundingFee" class="sub-num">
+                          <template v-if="row.fee">费 {{ formatCompactNum(row.fee) }}</template>
+                          <template v-if="row.fee && row.fundingFee"> · </template>
+                          <template v-if="row.fundingFee">资 {{ formatCompactNum(row.fundingFee) }}</template>
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="closeType" label="平仓方式" width="88" align="center">
+                    <template #default="{ row }">
+                      <el-tag :type="closeTypeTagType(row.closeType)" size="small" effect="plain">
+                        {{ closeTypeLabel(row.closeType) }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="平仓时间 / 持仓时长" min-width="138" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="sub-num">{{ formatDate(row.closeTime || row.openTime || undefined) }}</span>
+                        <span v-if="row.openTime && row.closeTime" class="sub-num muted">
+                          持仓 {{ formatHoldDuration(row.openTime, row.closeTime) }}
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
+
+              <div v-else class="table-wrap">
+                <el-table
+                  v-loading="ordersLoading"
+                  :data="filteredOrdersList"
+                  class="desk-table"
+                  header-cell-class-name="desk-table-header"
+                  table-layout="auto"
+                  empty-text="暂无委托记录"
+                >
+                  <el-table-column prop="symbol" label="交易对" min-width="126">
+                    <template #default="{ row }">
+                      <div class="symbol-cell is-clickable" @click="focusSymbolOnChart(row.symbol)">
+                        <span class="symbol-name">{{ row.symbol }}</span>
+                        <span v-if="row.leverage" class="mini-chip mini-chip--lev">{{ row.leverage }}x</span>
+                        <span v-if="row.isAlgoOrder" class="mini-chip mini-chip--algo">保护</span>
+                        <span v-else-if="row.reduceOnly" class="mini-chip mini-chip--neutral">减仓</span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="side" label="方向" width="84" align="center">
+                    <template #default="{ row }">
+                      <span class="dir-pill" :class="row.side === 'buy' ? 'is-long' : 'is-short'">
+                        {{ orderDirectionLabel(row) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="type" label="类型" width="88" align="center">
+                    <template #default="{ row }">
+                      <span class="nowrap-text">{{ orderTypeLabel(row.type || row.orderType) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="委托 / 均价" min-width="116" align="right">
+                    <template #default="{ row }">
+                      <div class="stack-cell">
+                        <span class="num-text">
+                          {{ row.price ? formatCompactNum(row.price) : (row.isAlgoOrder ? '条件触发' : (row.type === 'market' ? '市价' : '-')) }}
+                        </span>
+                        <span
+                          v-if="row.avgFilledPrice && formatCompactNum(row.avgFilledPrice) !== formatCompactNum(row.price || '')"
+                          class="sub-num"
+                        >
+                          均 {{ formatCompactNum(row.avgFilledPrice) }}
+                        </span>
+                      </div>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="quantity" label="数量" min-width="92" align="right">
+                    <template #default="{ row }">
+                      <span class="num-text">{{ row.quantity === '全仓' ? '全仓' : formatCompactNum(row.quantity) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="止盈 / 止损" min-width="116" align="right">
+                    <template #default="{ row }">
+                      <div v-if="row.takeProfitPrice || row.stopLossPrice" class="stack-cell">
+                        <span v-if="row.takeProfitPrice" class="tpsl-tp">盈 {{ formatCompactNum(row.takeProfitPrice) }}</span>
+                        <span v-if="row.stopLossPrice" class="tpsl-sl">损 {{ formatCompactNum(row.stopLossPrice) }}</span>
+                      </div>
+                      <span v-else class="text-muted">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="盈亏 / 费用" min-width="104" align="right">
+                    <template #default="{ row }">
+                      <div v-if="row.pnl || row.fee" class="stack-cell">
+                        <span v-if="row.pnl" class="num-text" :class="pnlClass(String(row.pnl))">
+                          {{ formatSignedMoney(row.pnl) }}
+                        </span>
+                        <span v-else class="text-muted">-</span>
+                        <span v-if="row.fee" class="sub-num">费 {{ formatCompactNum(row.fee) }}</span>
+                      </div>
+                      <span v-else class="text-muted">-</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="status" label="状态" width="84" align="center">
+                    <template #default="{ row }">
+                      <span class="status-chip" :class="`is-${orderStatusBucket(row.status)}`">
+                        {{ row.isAlgoOrder ? '策略生效' : orderStatusLabel(row.status) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column prop="createdAt" label="时间" min-width="118" align="right">
+                    <template #default="{ row }">
+                      <span class="sub-num">{{ formatDate(row.createdAt) }}</span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="操作" width="66" fixed="right" align="right">
+                    <template #default="{ row }">
+                      <el-button
+                        v-if="isCancellableOrder(row.status) && !row.isAlgoOrder"
+                        type="danger"
+                        link
+                        size="small"
+                        :loading="cancellingOrderId === (row.orderId || row.id)"
+                        @click="handleCancelOrder(row)"
+                      >
+                        撤单
+                      </el-button>
+                      <span v-else class="text-muted">{{ row.isAlgoOrder ? '保护' : '-' }}</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
+            </el-tab-pane>
+
+            <el-tab-pane name="pnlCurve">
+              <template #label>
+                <span class="tab-label-wrap">
+                  资金曲线
+                </span>
+              </template>
+              <div class="pnl-curve-toolbar">
+                <div class="pnl-curve-headline">
+                  <span class="muted-tip">开启后累计盈亏：</span>
+                  <span v-if="latestCumulative" class="chart-headline" :class="pnlClass(latestCumulative.cumulative)">
+                    {{ formatSignedMoney(latestCumulative.cumulative) }} USDT
+                    <span class="chart-headline-rate">({{ formatPercent(latestCumulative.cumulativeRate) }})</span>
+                  </span>
+                  <span v-else class="muted-tip">暂无净值采样</span>
+                </div>
+                <div class="pnl-curve-controls">
+                  <el-radio-group v-model="profitPeriod" size="small" @change="onProfitPeriodChange">
+                    <el-radio-button value="all">全部</el-radio-button>
+                    <el-radio-button value="1d">昨天</el-radio-button>
+                    <el-radio-button value="7d">近 7 天</el-radio-button>
+                    <el-radio-button value="30d">近 30 天</el-radio-button>
+                  </el-radio-group>
+                  <el-date-picker
+                    v-model="profitDateRange"
+                    type="daterange"
+                    size="small"
+                    range-separator="至"
+                    start-placeholder="开始"
+                    end-placeholder="结束"
+                    format="MM-DD"
+                    value-format="YYYY-MM-DD"
+                    :clearable="true"
+                    class="compact-date-picker"
+                    @change="onProfitDateRangeChange"
+                  />
+                </div>
+              </div>
+              <div ref="chartRef" class="pnl-chart-wrap" />
+            </el-tab-pane>
+          </el-tabs>
+        </section>
+      </div>
+
+      <!-- 轻量侧滑抽屉：宏观财经日历（不占底部账本 Tab） -->
+      <el-drawer v-model="macroDrawerVisible" title="未来 72 小时宏观财经日历" size="420px">
+        <div v-if="upcomingMacroEvents.length" class="macro-dock-grid">
+          <div
+            v-for="(ev, idx) in upcomingMacroEvents"
+            :key="ev.event_id || idx"
+            class="macro-dock-card"
+            :class="{ 'is-tier1': ev.is_tier1_crypto_event }"
+          >
+            <div class="mdc-top">
+              <span class="mdc-cd">{{ formatMacroEventCountdown(ev) }}</span>
+              <span class="mdc-time">{{ ev.release_time_bj }}</span>
+            </div>
+            <div class="mdc-title">{{ ev.title }}</div>
+            <div v-if="ev.actual || ev.forecast || ev.previous" class="mdc-nums">
+              <span v-if="ev.actual" class="mdc-actual">公布 {{ ev.actual }}</span>
+              <span v-if="ev.forecast">预期 {{ ev.forecast }}</span>
+              <span v-if="ev.previous">前值 {{ ev.previous }}</span>
             </div>
           </div>
         </div>
+        <el-empty v-else description="未来 72 小时暂无高危宏观财经节点" :image-size="44" />
+      </el-drawer>
+
+      <!-- 轻量侧滑抽屉：执行提醒审计（替代全宽黄色横幅与底部 Tab） -->
+      <el-drawer v-model="missedDrawerVisible" title="执行提醒与巡检记录" size="560px">
+        <div class="sub-filter-bar missed-dock-toolbar" style="margin-bottom: 12px">
+          <div class="sub-filter-left mdt-filters">
+            <el-radio-group v-model="missedCategoryFilter" size="small">
+              <el-radio-button v-for="f in missedFilterOptions" :key="f.value" :value="f.value">
+                {{ f.label }} {{ f.count }}
+              </el-radio-button>
+            </el-radio-group>
+            <el-checkbox v-model="missedOnlyUnread" size="small" class="mdt-unread-check">仅看未读</el-checkbox>
+          </div>
+          <div class="sub-filter-right mdt-ops">
+            <el-button size="small" plain :loading="missedLoading" @click="fetchMissedExecutions">刷新</el-button>
+            <el-button
+              v-if="missedSummary.unreadTotal > 0"
+              size="small"
+              type="primary"
+              plain
+              :loading="ackingMissed"
+              @click="handleAckAllMissed"
+            >
+              全部已读
+            </el-button>
+          </div>
+        </div>
+        <div v-loading="missedLoading" class="missed-list">
+          <template v-if="filteredMissedItems.length">
+            <div
+              v-for="item in filteredMissedItems"
+              :key="item.id"
+              class="missed-row-card"
+              :class="[`is-${item.severity}`, { 'is-acked': item.acknowledged }]"
+            >
+              <div class="mrc-main">
+                <div class="mrc-head">
+                  <span class="mrc-sev-pill" :class="`is-${item.severity}`">{{ missedSeverityLabel(item) }}</span>
+                  <strong v-if="item.symbol" class="mrc-sym">{{ item.symbol }}</strong>
+                  <strong class="mrc-title">{{ item.title }}</strong>
+                  <span class="mrc-time">{{ formatDate(item.occurred_at) }}</span>
+                </div>
+                <div class="mrc-reason">
+                  <span>{{ item.reason }}</span>
+                </div>
+              </div>
+              <div class="mrc-actions">
+                <el-button
+                  v-if="item.action_hint"
+                  size="small"
+                  :type="item.severity === 'critical' ? 'danger' : 'warning'"
+                  plain
+                  @click="handleMissedAction(item); missedDrawerVisible = false"
+                >
+                  {{ item.action_hint.label }}
+                </el-button>
+                <el-button
+                  v-if="!item.acknowledged"
+                  size="small"
+                  text
+                  type="info"
+                  @click="handleAckOneMissed(item.id)"
+                >
+                  已读
+                </el-button>
+              </div>
+            </div>
+          </template>
+          <el-empty v-else description="近 7 天暂无执行缺口或逾期提醒，运行正常" :image-size="44" />
+        </div>
+      </el-drawer>
+
+      <!-- 3B. 视图二：CIO 深度作战室 -->
+      <div
+        v-if="isCioMode"
+        v-show="workspaceView === 'warroom'"
+        class="warroom-view"
+      >
+        <AgentPlaybookWarRoom
+          ref="warRoomRef"
+          :agent-id="agent.id"
+          :live-prices="livePriceMap"
+          :symbols="agentSymbols"
+          :sniper-mode="isSniperMode"
+          @playbook-loaded="onPlaybookLoaded"
+          @focus-plan="handleFocusPlanFromWarRoom"
+          @focus-symbol="handleFocusSymbolFromWarRoom"
+          @orders-changed="handleOrdersChangedFromWarRoom"
+        />
       </div>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onMounted, computed, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Loading, Setting } from '@element-plus/icons-vue'
+import { ref, watch, onMounted, computed, onUnmounted, nextTick } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Loading, Setting, Refresh, MoreFilled, Bell } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import type { ECharts } from 'echarts'
 import { chartTheme } from '@/styles/chartTheme'
 import { agentsApi } from '@/api/agents'
-import type { AgentListItem, AgentOperationItem, OperationType, ExchangeCode } from '@/api/agents'
+import type {
+  ActionPlanItem,
+  AgentListItem,
+  AgentOperationItem,
+  LiveAgentStatusRes,
+  MacroCalendarEvent,
+  MissedExecutionItem,
+  MissedExecutionSummary,
+  OperationType,
+  ExchangeCode,
+  PositionHistoryItem,
+  TradingPlaybook,
+  WakeupTrigger,
+} from '@/api/agents'
 import type { PositionListItem } from '@/api/positions'
 import type { OrderListItem, OrderStatus } from '@/api/orders'
+import AgentPlaybookWarRoom from '@/components/AgentPlaybookWarRoom.vue'
+import AgentKlineChart from '@/components/AgentKlineChart.vue'
+import ActionPlanCard from '@/components/ActionPlanCard.vue'
+import { formatDynamicPrice } from '@/utils/indicators'
 
 const props = defineProps<{
   agentId: string | null
@@ -260,42 +1182,621 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'open-strategy': []
+  'edit-agent': []
+  'delete-agent': []
+  'create-agent': []
   'refresh': []
 }>()
 
 const loading = ref(false)
 const agent = ref<AgentListItem | null>(null)
+const liveStatus = ref<LiveAgentStatusRes | null>(null)
+const playbookBrief = ref<TradingPlaybook | null>(null)
 const toggleLoading = ref(false)
+const refreshingAll = ref(false)
+const emergencyStopping = ref(false)
+const warRoomRef = ref<InstanceType<typeof AgentPlaybookWarRoom>>()
+const klineChartRef = ref<InstanceType<typeof AgentKlineChart>>()
+
+const workspaceView = ref<'desk' | 'warroom'>('desk')
+const rightRailTab = ref<'plans' | 'operations'>('plans')
+const dockTab = ref<'positions' | 'history' | 'pnlCurve'>('history')
+const historySubTab = ref<'positions' | 'orders'>('positions')
+const macroDrawerVisible = ref(false)
+const missedDrawerVisible = ref(false)
+
+const missedLoading = ref(false)
+const ackingMissed = ref(false)
+const missedItems = ref<MissedExecutionItem[]>([])
+const missedSummary = ref<MissedExecutionSummary>({
+  total: 0,
+  unreadTotal: 0,
+  unreadAlertCount: 0,
+  criticalCount: 0,
+  warningCount: 0,
+  infoCount: 0,
+  overdueCount: 0,
+  blockedCount: 0,
+  deferredCount: 0,
+})
+const missedCategoryFilter = ref<'all' | 'overdue' | 'blocked' | 'deferred'>('all')
+const missedOnlyUnread = ref(false)
+
+const activeChartSymbol = ref<string>('')
+const focusedPlanId = ref<string | null>(null)
+const livePriceMap = ref<Record<string, number>>({})
 
 const chartRef = ref<HTMLElement | null>(null)
 let chartInstance: ECharts | null = null
 
-const profitPeriod = ref('7d')
+const profitPeriod = ref('all')
 const profitDateRange = ref<[string, string] | null>(null)
-const profitCurveData = ref<{ time: string; pnl: number; rate: number }[]>([])
+const profitCurveData = ref<{
+  time: string
+  cumulative: number
+  cumulativeRate: number
+  equity: number | null
+  unrealizedPnl: number
+  unrealizedRate: number
+}[]>([])
 
-const leftTab = ref<'positions' | 'orders'>('positions')
 const positionsLoading = ref(false)
 const ordersLoading = ref(false)
-const positionsList = ref<PositionListItem[]>([])
+const positionHistoryLoading = ref(false)
+const positionHistoryLoaded = ref(false)
+const positionHistoryList = ref<PositionHistoryItem[]>([])
+const posHistorySideFilter = ref<'all' | 'long' | 'short'>('all')
+const posHistoryPnlFilter = ref<'all' | 'win' | 'loss'>('all')
+const posHistoryOnlyAgentSymbols = ref(true)
+const posHistoryOnlyAfterAgentStart = ref(true)
+const posHistoryAgentStartedAt = ref<string | null>(null)
+
+const cancellingOrderId = ref<string | null>(null)
+const cancellingAllOrders = ref(false)
+const closingPositionKey = ref<string | null>(null)
+
+const positionsList = ref<(PositionListItem & {
+  avgPrice?: string | number | null
+  markPrice?: string | number | null
+  unrealizedPnlRatio?: string | number | null
+  leverage?: string
+  stopLossPrice?: number
+  takeProfitPrice?: number
+})[]>([])
 const ordersList = ref<OrderListItem[]>([])
+const orderStatusFilter = ref<'all' | 'open' | 'filled' | 'cancelled'>('open')
 
 const operationsLoading = ref(false)
 const operationsList = ref<AgentOperationItem[]>([])
 const operationsPeriod = ref('7d')
 const operationsDateRange = ref<[string, string] | null>(null)
 
+const isCioMode = computed(() => agent.value?.strategyConfig?.decisionMode !== 'rule')
+const isSniperMode = computed(() => Boolean(agent.value?.strategyConfig?.traderConfig?.sniperMode))
+
+function formatShortClock(iso?: string | null): string {
+  if (!iso) return '-'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return '-'
+  return dt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
+const agentMarketEnvironment = computed<'live' | 'sandbox'>(() => {
+  const env = liveStatus.value?.environment || agent.value?.exchangeEnvironment
+  return env === 'sandbox' ? 'sandbox' : 'live'
+})
+
+const warRoomReplanning = computed(() => Boolean((warRoomRef.value as any)?.replanning))
+
+const agentSymbols = computed<string[]>(() => {
+  const syms = agent.value?.strategyConfig?.symbols || []
+  const cleaned = syms.map((s) => canonSym(s)).filter(Boolean)
+  if (cleaned.length) return Array.from(new Set(cleaned))
+  const fromPlans = (playbookBrief.value?.action_plans || []).map((p) => canonSym(p.symbol)).filter(Boolean)
+  if (fromPlans.length) return Array.from(new Set(fromPlans))
+  return ['ETHUSDT']
+})
+
+function canonSym(raw?: string | null): string {
+  return String(raw || '').trim().toUpperCase().replace(/-SWAP$/i, '').replace(/[-_/]/g, '')
+}
+
+function resolveLivePrice(sym: string): number | null {
+  const key = canonSym(sym)
+  const val = livePriceMap.value[key]
+  if (typeof val === 'number' && val > 0) return val
+  const pos = positionsList.value.find((p) => canonSym(p.symbol) === key)
+  const mark = Number(pos?.markPrice || 0)
+  return mark > 0 ? mark : null
+}
+
+function onChartPriceUpdated(payload: { symbol: string; price: number; change24h: number | null }) {
+  const key = canonSym(payload.symbol)
+  if (key && payload.price > 0) {
+    livePriceMap.value = { ...livePriceMap.value, [key]: payload.price }
+  }
+}
+
+function focusSymbolOnChart(symbol: string) {
+  const c = canonSym(symbol)
+  if (!c) return
+  activeChartSymbol.value = c
+}
+
+function handleFocusPlanOnChart(plan: ActionPlanItem) {
+  focusedPlanId.value = focusedPlanId.value === plan.plan_id ? null : plan.plan_id
+  focusSymbolOnChart(plan.symbol)
+}
+
+function handleFocusPlanFromWarRoom(plan: ActionPlanItem) {
+  focusedPlanId.value = plan.plan_id
+  focusSymbolOnChart(plan.symbol)
+  workspaceView.value = 'desk'
+  rightRailTab.value = 'plans'
+}
+
+function handleFocusSymbolFromWarRoom(symbol: string) {
+  focusSymbolOnChart(symbol)
+  workspaceView.value = 'desk'
+  rightRailTab.value = 'plans'
+}
+
+const activeWakeupTriggers = computed<WakeupTrigger[]>(() =>
+  (playbookBrief.value?.wakeup_triggers || []).filter(
+    (wt) => wt.status === 'watching' || wt.status === 'armed',
+  ),
+)
+
+const recentTriggeredWakeups = computed<WakeupTrigger[]>(() => {
+  const fired = (playbookBrief.value?.wakeup_triggers || []).filter((wt) => wt.status === 'triggered')
+  return [...fired]
+    .sort((a, b) => {
+      const ta = a.last_triggered_at ? new Date(a.last_triggered_at).getTime() : 0
+      const tb = b.last_triggered_at ? new Date(b.last_triggered_at).getTime() : 0
+      return tb - ta
+    })
+    .slice(0, 2)
+})
+
+const railWakeupTriggers = computed<WakeupTrigger[]>(() => [
+  ...activeWakeupTriggers.value,
+  ...recentTriggeredWakeups.value,
+])
+
+function railSentinelStatusText(wt: WakeupTrigger): string {
+  if (wt.status === 'triggered') return `已唤醒AI(${wt.trigger_count || 1})`
+  if (wt.status === 'armed') return '已破位·未唤醒'
+  if (wt.kind === 'breakout_retest') return '未唤醒·待破位'
+  if (wt.kind === 'candle_close') return `未唤醒·${(wt.timeframe || '1h').toUpperCase()}收线`
+  if (wt.kind === 'scheduled_time') return '未唤醒·定时'
+  return '未唤醒·触价'
+}
+
+function railSentinelProgressHint(
+  wt: WakeupTrigger,
+): { tone: 'triggered' | 'ready' | 'armed' | 'waiting'; text: string } | null {
+  if (wt.status === 'triggered') {
+    const t = wt.last_triggered_at
+      ? new Date(wt.last_triggered_at).toLocaleString('zh-CN', {
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        })
+      : ''
+    return {
+      tone: 'triggered',
+      text: t ? `已于 ${t} 唤醒 AI` : '已唤醒 AI 执行复核',
+    }
+  }
+  const livePx = wt.symbol ? resolveLivePrice(wt.symbol) : null
+  if (wt.status === 'armed') {
+    return {
+      tone: 'armed',
+      text: `已破位，待回抽 ${formatDynamicPrice(wt.retest_zone_low)}-${formatDynamicPrice(wt.retest_zone_high)}`,
+    }
+  }
+  if (wt.kind === 'candle_close' && livePx && wt.target_price && wt.target_price > 0) {
+    const isAbove = wt.direction !== 'below'
+    const satisfied = isAbove ? livePx >= wt.target_price : livePx <= wt.target_price
+    if (satisfied) {
+      return {
+        tone: 'ready',
+        text: `现价已达标，等下根 ${(wt.timeframe || '1h').toUpperCase()} 整点收线`,
+      }
+    }
+    const pct = ((wt.target_price - livePx) / livePx) * 100
+    return {
+      tone: 'waiting',
+      text: `距 ${formatDynamicPrice(wt.target_price)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`,
+    }
+  }
+  if (wt.kind === 'breakout_retest' && livePx && wt.break_level && wt.break_level > 0) {
+    const isBelow = wt.break_direction !== 'above'
+    const crossed = isBelow ? livePx <= wt.break_level : livePx >= wt.break_level
+    if (crossed) {
+      return {
+        tone: 'ready',
+        text: wt.require_break_close
+          ? `现价已破位，等 ${(wt.timeframe || '15m').toUpperCase()} 收盘确认`
+          : `现价已触达破位位，待下轮巡检`,
+      }
+    }
+    const pct = ((wt.break_level - livePx) / livePx) * 100
+    return {
+      tone: 'waiting',
+      text: `距破位 ${formatDynamicPrice(wt.break_level)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`,
+    }
+  }
+  if (wt.kind === 'price_cross' && livePx && wt.target_price && wt.target_price > 0) {
+    const pct = ((wt.target_price - livePx) / livePx) * 100
+    return {
+      tone: 'waiting',
+      text: `距 ${formatDynamicPrice(wt.target_price)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`,
+    }
+  }
+  if (wt.kind === 'scheduled_time' && wt.wake_at) {
+    const diffMin = Math.round((new Date(wt.wake_at).getTime() - Date.now()) / 60000)
+    if (!Number.isNaN(diffMin)) {
+      if (diffMin <= 0) return { tone: 'ready', text: '已到唤醒时间，待下轮巡检' }
+      const h = Math.floor(diffMin / 60)
+      const m = diffMin % 60
+      return { tone: 'waiting', text: h > 0 ? `倒计时 ${h}h ${m}m` : `倒计时 ${m}m` }
+    }
+  }
+  return null
+}
+
+async function triggerQuickReplan(scope: 'tactical' | 'strategic') {
+  if (!warRoomRef.value) return
+  await warRoomRef.value.handleReplan(scope)
+  await fetchMissedExecutions()
+}
+
+async function handleQuickPlanAction(planId: string, action: 'pause' | 'resume' | 'void') {
+  if (!warRoomRef.value) return
+  await warRoomRef.value.handlePlanAction(planId, action)
+  await fetchMissedExecutions()
+}
+
+async function handleOrdersChangedFromWarRoom() {
+  await Promise.all([fetchOrders(), fetchPositions(), fetchOperations(), fetchMissedExecutions()])
+}
+
+const unreadUrgentMissedItems = computed<MissedExecutionItem[]>(() =>
+  missedItems.value.filter(
+    (it) => !it.acknowledged && (it.severity === 'critical' || it.severity === 'warning'),
+  ),
+)
+
+const missedFilterOptions = computed(() => [
+  { value: 'all' as const, label: '全部', count: missedSummary.value.total },
+  { value: 'overdue' as const, label: '逾期漏跑', count: missedSummary.value.overdueCount },
+  { value: 'blocked' as const, label: '拦截失败', count: missedSummary.value.blockedCount },
+  { value: 'deferred' as const, label: '暂缓过期', count: missedSummary.value.deferredCount },
+])
+
+const filteredMissedItems = computed<MissedExecutionItem[]>(() =>
+  missedItems.value.filter((it) => {
+    if (missedOnlyUnread.value && it.acknowledged) return false
+    if (missedCategoryFilter.value !== 'all' && it.category !== missedCategoryFilter.value) return false
+    return true
+  }),
+)
+
+function getPlanMissedNotice(planId: string): { severity: 'critical' | 'warning' | 'info'; reason: string } | null {
+  const hit = missedItems.value.find(
+    (it) => it.plan_id === planId && !it.acknowledged && (it.severity === 'critical' || it.severity === 'warning'),
+  )
+  if (!hit) return null
+  return { severity: hit.severity, reason: hit.reason }
+}
+
+function missedSeverityLabel(item: MissedExecutionItem): string {
+  if (item.severity === 'critical') return '执行故障'
+  if (item.category === 'overdue') return '逾期未跑'
+  if (item.category === 'blocked') return '拦截未挂'
+  return '暂缓/放弃'
+}
+
+async function fetchMissedExecutions() {
+  if (!props.agentId) {
+    missedItems.value = []
+    return
+  }
+  missedLoading.value = true
+  try {
+    const res = await agentsApi.getMissedExecutions(props.agentId, { days: 7, limit: 60 })
+    missedItems.value = res?.items ?? []
+    if (res?.summary) {
+      missedSummary.value = res.summary
+    }
+  } catch {
+    // 静默忽略单次巡检失败
+  } finally {
+    missedLoading.value = false
+  }
+}
+
+async function handleAckOneMissed(alertId: string) {
+  if (!props.agentId) return
+  try {
+    await agentsApi.ackMissedExecutions(props.agentId, { alertIds: [alertId] })
+    await fetchMissedExecutions()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '标记已读失败')
+  }
+}
+
+async function handleAckAllMissed() {
+  if (!props.agentId) return
+  ackingMissed.value = true
+  try {
+    await agentsApi.ackMissedExecutions(props.agentId, { ackAll: true })
+    ElMessage.success('已将当前未执行提醒全部标为已读')
+    await fetchMissedExecutions()
+  } catch (e: any) {
+    ElMessage.error(e?.message || '操作失败')
+  } finally {
+    ackingMissed.value = false
+  }
+}
+
+async function handleMissedAction(item: MissedExecutionItem) {
+  const hint = item.action_hint
+  if (!hint) return
+  if (hint.type === 'start_agent') {
+    if (agent.value && agent.value.status !== 'running') {
+      await handleToggle()
+      await fetchMissedExecutions()
+    }
+    return
+  }
+  if (hint.type === 'replan_tactical') {
+    await triggerQuickReplan('tactical')
+    return
+  }
+  if (hint.type === 'replan_strategic') {
+    await triggerQuickReplan('strategic')
+    return
+  }
+  if (hint.type === 'open_strategy') {
+    emit('open-strategy')
+    return
+  }
+  if (hint.type === 'open_warroom') {
+    workspaceView.value = 'warroom'
+    return
+  }
+  if (hint.type === 'focus_plan') {
+    const targetPlan = (playbookBrief.value?.action_plans || []).find((p) => p.plan_id === (hint.plan_id || item.plan_id))
+    if (targetPlan) {
+      handleFocusPlanFromWarRoom(targetPlan)
+    } else if (item.symbol) {
+      focusSymbolOnChart(item.symbol)
+    }
+  }
+}
+
+const liveUnrealizedPnl = computed<number>(() => {
+  if (positionsList.value.length > 0) {
+    return positionsList.value.reduce((acc, p) => acc + (parseFloat(String(p.unrealizedPnl || '0')) || 0), 0)
+  }
+  return 0
+})
+
+const linkHealthPill = computed<{
+  level: 'ok' | 'warn' | 'err'
+  label: string
+  tooltip: string
+} | null>(() => {
+  const st = liveStatus.value
+  const h = st?.okxHealth
+  if (!st && !h) return null
+
+  const errs = Number(st?.consecutiveErrors || 0)
+  const netFails = Number(h?.consecutiveFailures || 0)
+  const avgMs = h?.avgLatencyMs ?? h?.lastLatencyMs ?? null
+  const tickMs = st?.lastTickDurationMs ?? null
+  const timeouts = Number(h?.totalTimeouts || 0)
+
+  let level: 'ok' | 'warn' | 'err' = 'ok'
+  let label = avgMs != null ? `OKX ${Math.round(avgMs)}ms` : '链路就绪'
+
+  if (st?.state === 'cooldown' || errs >= 3 || netFails >= 3) {
+    level = 'err'
+    label = st?.state === 'cooldown' ? '冷却中' : `链路异常(${Math.max(errs, netFails)})`
+  } else if (errs > 0 || netFails > 0 || (avgMs != null && avgMs > 1500)) {
+    level = 'warn'
+    label = avgMs != null ? `OKX ${Math.round(avgMs)}ms · 波动` : '链路波动'
+  }
+
+  const parts: string[] = []
+  if (avgMs != null) parts.push(`OKX 均延迟 ${Math.round(avgMs)}ms`)
+  if (tickMs != null) parts.push(`最近轮次耗时 ${(tickMs / 1000).toFixed(1)}s`)
+  if (st?.lastSuccessTime) parts.push(`最近正常心跳 ${new Date(st.lastSuccessTime).toLocaleTimeString('zh-CN', { hour12: false })}`)
+  parts.push(`累计超时 ${timeouts} 次`)
+  if (st?.lastError) parts.push(`最近告警: ${st.lastError}`)
+  else if (h?.lastError && netFails > 0) parts.push(`最近网络异常: ${h.lastError}`)
+
+  return { level, label, tooltip: parts.join(' ｜ ') }
+})
+
+const upcomingMacroEvents = computed<MacroCalendarEvent[]>(() => {
+  const list = playbookBrief.value?.macro_calendar_events || []
+  const nowSec = Math.floor(Date.now() / 1000)
+  return [...list]
+    .filter((ev) => !ev.timestamp || (ev.timestamp >= nowSec - 6 * 3600 && ev.timestamp <= nowSec + 72 * 3600))
+    .sort((a, b) => {
+      const aTier = a.is_tier1_crypto_event ? 0 : 1
+      const bTier = b.is_tier1_crypto_event ? 0 : 1
+      if (aTier !== bTier) return aTier - bTier
+      return (a.timestamp || 0) - (b.timestamp || 0)
+    })
+    .slice(0, 8)
+})
+
+const imminentMacroEvent = computed<MacroCalendarEvent | null>(() => {
+  const list = playbookBrief.value?.macro_calendar_events || []
+  const nowMs = Date.now()
+  const candidates = list
+    .filter((ev) => ev.is_tier1_crypto_event && ev.timestamp)
+    .filter((ev) => {
+      const diffMin = (ev.timestamp! * 1000 - nowMs) / 60000
+      return diffMin > -30 && diffMin <= 720
+    })
+    .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+  return candidates[0] ?? null
+})
+
+const imminentMacroCountdown = computed(() => {
+  const ev = imminentMacroEvent.value
+  return ev ? formatMacroEventCountdown(ev) : ''
+})
+
+function formatMacroEventCountdown(ev: MacroCalendarEvent): string {
+  if (!ev.timestamp) return '近期'
+  const diffMin = Math.round((ev.timestamp * 1000 - Date.now()) / 60000)
+  if (diffMin > 0) {
+    const h = Math.floor(diffMin / 60)
+    const m = diffMin % 60
+    return h > 0 ? `距今 ${h}h ${m}m` : `距今仅 ${m}m`
+  }
+  return `刚公布 ${Math.abs(diffMin)}m前`
+}
+
+function onPlaybookLoaded(pb: TradingPlaybook | null) {
+  playbookBrief.value = pb
+}
+
+function jumpToDeskTab(tab: 'positions' | 'history' | 'pnlCurve') {
+  workspaceView.value = 'desk'
+  dockTab.value = tab
+}
+
+function handleMoreCommand(cmd: string) {
+  if (cmd === 'edit') emit('edit-agent')
+  else if (cmd === 'create') emit('create-agent')
+  else if (cmd === 'delete') emit('delete-agent')
+  else if (cmd === 'emergency') handleEmergencyStopAndClose()
+}
+
+function biasLabel(b?: string): string {
+  if (b === 'bullish') return '看多'
+  if (b === 'bearish') return '看空'
+  return '中性震荡'
+}
+
+function regimeLabel(r?: string): string {
+  if (r === 'trend') return '趋势'
+  if (r === 'transition') return '切换'
+  return '震荡'
+}
+
+const posHistoryEmptyText = computed(() => {
+  if (posHistoryOnlyAfterAgentStart.value) {
+    if (!posHistoryAgentStartedAt.value) {
+      return 'Agent 尚未开启，暂无开启后的历史仓位（取消勾选「仅开启后」可查看账户历史）'
+    }
+    return `暂无开启 Agent（${formatDate(posHistoryAgentStartedAt.value)}）之后的历史已平仓位`
+  }
+  return '暂无历史已平仓位'
+})
+
+const filteredPositionHistory = computed(() =>
+  positionHistoryList.value.filter((item) => {
+    if (posHistorySideFilter.value !== 'all' && item.side !== posHistorySideFilter.value) return false
+    const pnl = parseFloat(String(item.realizedPnl || '0'))
+    if (posHistoryPnlFilter.value === 'win' && !(pnl > 0)) return false
+    if (posHistoryPnlFilter.value === 'loss' && !(pnl < 0)) return false
+    return true
+  })
+)
+
+const filteredPosHistoryStats = computed(() => {
+  const list = filteredPositionHistory.value
+  let winCount = 0
+  let lossCount = 0
+  let totalPnl = 0
+  for (const item of list) {
+    const pnl = parseFloat(String(item.realizedPnl || '0')) || 0
+    totalPnl += pnl
+    if (pnl > 0) winCount += 1
+    else if (pnl < 0) lossCount += 1
+  }
+  const total = list.length
+  const winRate = total > 0 ? Number(((winCount / total) * 100).toFixed(1)) : 0
+  return { total, winCount, lossCount, winRate, totalPnl }
+})
+
+function closeTypeLabel(t?: string): string {
+  const map: Record<string, string> = {
+    closed: '全部平仓',
+    partially_closed: '部分平仓',
+    liquidated: '强平',
+    partial_liquidated: '部分强平',
+    adl: 'ADL减仓',
+    delivery: '交割',
+  }
+  return map[String(t || '').toLowerCase()] ?? '已平仓'
+}
+
+function closeTypeTagType(t?: string): 'success' | 'warning' | 'danger' | 'info' {
+  const k = String(t || '').toLowerCase()
+  if (k === 'liquidated' || k === 'partial_liquidated' || k === 'adl') return 'danger'
+  if (k === 'partially_closed') return 'warning'
+  return 'info'
+}
+
+function formatHoldDuration(openIso?: string | null, closeIso?: string | null): string {
+  if (!openIso || !closeIso) return '-'
+  const ms = Math.max(0, new Date(closeIso).getTime() - new Date(openIso).getTime())
+  if (Number.isNaN(ms)) return '-'
+  const totalMin = Math.floor(ms / 60000)
+  if (totalMin < 1) return '<1分'
+  const days = Math.floor(totalMin / 1440)
+  const hours = Math.floor((totalMin % 1440) / 60)
+  const mins = totalMin % 60
+  if (days > 0) return `${days}天${hours}时`
+  if (hours > 0) return `${hours}时${mins}分`
+  return `${mins}分`
+}
+
+function orderStatusBucket(status?: string): 'open' | 'filled' | 'cancelled' | 'other' {
+  const s = String(status || '').toLowerCase()
+  if (s === 'open' || s === 'live' || s === 'pending' || s === 'partial' || s === 'partially_filled') return 'open'
+  if (s === 'filled') return 'filled'
+  if (s === 'cancelled' || s === 'canceled') return 'cancelled'
+  return 'other'
+}
+
+const orderStatusCounts = computed(() => ({
+  all: ordersList.value.length,
+  open: ordersList.value.filter((o) => orderStatusBucket(o.status) === 'open').length,
+  filled: ordersList.value.filter((o) => orderStatusBucket(o.status) === 'filled').length,
+  cancelled: ordersList.value.filter((o) => orderStatusBucket(o.status) === 'cancelled').length,
+}))
+
+const filteredOrdersList = computed(() => {
+  if (orderStatusFilter.value === 'all') return ordersList.value
+  return ordersList.value.filter((o) => orderStatusBucket(o.status) === orderStatusFilter.value)
+})
+
+const activeOpenOrdersCount = computed(() =>
+  ordersList.value.filter((o) => isCancellableOrder(o.status) && !o.isAlgoOrder).length
+)
+
 const runningDuration = computed(() => {
   if (!agent.value?.lastRunAt || agent.value.status !== 'running') return ''
   const start = new Date(agent.value.lastRunAt).getTime()
-  const now = Date.now()
-  const diff = now - start
+  const diff = Math.max(0, Date.now() - start)
   const days = Math.floor(diff / (1000 * 60 * 60 * 24))
   const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60))
   const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60))
-  if (days > 0) return `${days}天${hours}小时`
-  if (hours > 0) return `${hours}小时${minutes}分钟`
-  return `${minutes}分钟`
+  if (days > 0) return `${days}天${hours}时`
+  if (hours > 0) return `${hours}时${minutes}分`
+  return `${minutes}分`
 })
 
 function exchangeLabel(code?: ExchangeCode): string {
@@ -312,25 +1813,64 @@ function operationTypeLabel(t: OperationType): string {
     close_short: '平空',
     adjust: '调仓',
     cancel_order: '撤单',
-    other: '其他',
+    other: '系统',
   }
   return map[t] ?? t
 }
 
-function orderStatusLabel(s: OrderStatus): string {
-  const map: Record<OrderStatus, string> = {
+function orderTypeLabel(t?: string): string {
+  const key = String(t || '').toLowerCase()
+  if (key === 'market') return '市价'
+  if (key === 'limit') return '限价'
+  if (key === 'oco') return '止盈止损'
+  if (key === 'conditional') return '条件单'
+  return key || '-'
+}
+
+function orderDirectionLabel(row: OrderListItem): string {
+  const act = String(row.action || '').toLowerCase()
+  if (act === 'open_long') return '开多'
+  if (act === 'open_short') return '开空'
+  if (act === 'close_long' || act === 'reduce_long') return '平多'
+  if (act === 'close_short' || act === 'reduce_short') return '平空'
+  if (row.reduceOnly) return row.side === 'buy' ? '平空' : '平多'
+  return row.side === 'buy' ? '买' : '卖'
+}
+
+function formatCompactNum(s: string | number | null | undefined): string {
+  if (s === null || s === undefined || s === '') return '-'
+  const n = parseFloat(String(s))
+  if (Number.isNaN(n)) return String(s)
+  const fixed = Math.abs(n) >= 100 ? n.toFixed(2) : Math.abs(n) >= 1 ? n.toFixed(4) : n.toFixed(6)
+  return fixed.replace(/\.?0+$/, '') || '0'
+}
+
+function isCancellableOrder(status?: string): boolean {
+  const s = String(status || '').toLowerCase()
+  return s === 'open' || s === 'live' || s === 'pending' || s === 'partial' || s === 'partially_filled'
+}
+
+function orderStatusLabel(s: OrderStatus | string): string {
+  const key = String(s || '').toLowerCase()
+  const map: Record<string, string> = {
+    open: '挂单中',
+    live: '挂单中',
     pending: '待成交',
     partial: '部分成交',
+    partially_filled: '部分成交',
     filled: '已成交',
-    cancelled: '已取消',
+    cancelled: '已撤销',
+    canceled: '已撤销',
     failed: '失败',
   }
-  return map[s] ?? s
+  return map[key] ?? String(s || '-')
 }
 
 function formatDate(iso?: string): string {
   if (!iso) return '-'
-  return new Date(iso).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 function formatNum(s: string | number): string {
@@ -368,7 +1908,7 @@ function formatSignedMoney(s: string | number | undefined): string {
   if (s === undefined) return '-'
   const n = parseFloat(String(s))
   if (Number.isNaN(n)) return String(s)
-  const sign = n > 0 ? '+' : ''
+  const sign = n >= 0 ? '+' : ''
   return `${sign}${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
@@ -376,14 +1916,18 @@ function formatChartTime(iso: string): string {
   if (!iso) return '-'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
-const latestUnrealized = computed(() => {
+const latestCumulative = computed(() => {
   const pts = profitCurveData.value
   if (!pts.length) return null
   const last = pts[pts.length - 1]
-  return { pnl: last.pnl, rate: last.rate }
+  return {
+    cumulative: last.cumulative,
+    cumulativeRate: last.cumulativeRate,
+    equity: last.equity,
+  }
 })
 
 function renderChart() {
@@ -391,67 +1935,66 @@ function renderChart() {
   if (chartInstance) chartInstance.dispose()
   chartInstance = echarts.init(chartRef.value, chartTheme)
   const times = profitCurveData.value.map((p) => formatChartTime(p.time))
-  const pnlValues = profitCurveData.value.map((p) => p.pnl)
+  const pnlValues = profitCurveData.value.map((p) => p.cumulative)
   const lastPnl = pnlValues[pnlValues.length - 1] ?? 0
-  const lineColor = lastPnl >= 0 ? '#00D26A' : '#FF4D4D'
-  const areaTop = lastPnl >= 0 ? 'rgba(0, 210, 106, 0.2)' : 'rgba(255, 77, 77, 0.2)'
+  const lineColor = lastPnl >= 0 ? '#16A34A' : '#DC2626'
+  const areaTop = lastPnl >= 0 ? 'rgba(22, 163, 74, 0.14)' : 'rgba(220, 38, 38, 0.14)'
 
   chartInstance.setOption({
-    grid: { left: 56, right: 24, top: 24, bottom: 32 },
+    grid: { left: 56, right: 18, top: 18, bottom: 26 },
     tooltip: {
       trigger: 'axis',
-      backgroundColor: 'rgba(17,24,39,0.95)',
-      borderColor: 'rgba(148,163,184,0.15)',
-      textStyle: { color: '#F1F5F9', fontSize: 12 },
+      backgroundColor: 'rgba(15, 23, 42, 0.94)',
+      borderColor: 'rgba(148, 163, 184, 0.2)',
+      textStyle: { color: '#F8FAFC', fontSize: 12 },
       formatter(params: any) {
         const items = Array.isArray(params) ? params : [params]
         const idx = items[0]?.dataIndex ?? 0
         const raw = profitCurveData.value[idx]
         if (!raw) return ''
-        const pnlSign = raw.pnl > 0 ? '+' : ''
-        const rateSign = raw.rate > 0 ? '+' : ''
-        return [
+        const cumSign = raw.cumulative > 0 ? '+' : ''
+        const rateSign = raw.cumulativeRate > 0 ? '+' : ''
+        const uplSign = raw.unrealizedPnl > 0 ? '+' : ''
+        const lines = [
           formatChartTime(raw.time),
-          `浮盈：${pnlSign}${raw.pnl.toFixed(2)} USDT (${rateSign}${raw.rate.toFixed(2)}%)`,
-        ].join('<br/>')
+          `累计盈亏：${cumSign}${raw.cumulative.toFixed(2)} USDT (${rateSign}${raw.cumulativeRate.toFixed(2)}%)`,
+        ]
+        if (raw.equity !== null && raw.equity > 0) {
+          lines.push(`账户总权益：${raw.equity.toFixed(2)} USDT`)
+        }
+        lines.push(`当时持仓浮盈：${uplSign}${raw.unrealizedPnl.toFixed(2)} USDT`)
+        return lines.join('<br/>')
       },
     },
     xAxis: {
       type: 'category',
       data: times,
       axisLabel: { color: '#64748B', fontSize: 11 },
-      axisLine: { lineStyle: { color: 'rgba(148,163,184,0.08)' } },
+      axisLine: { lineStyle: { color: '#E2E8F0' } },
       axisTick: { show: false },
     },
     yAxis: {
       type: 'value',
-      name: '浮盈 (USDT)',
-      nameTextStyle: { color: '#64748B', fontSize: 11 },
       axisLabel: {
         color: '#64748B',
         fontSize: 11,
-        formatter: (v: number) => {
-          const sign = v > 0 ? '+' : ''
-          return `${sign}${v.toFixed(0)}`
-        },
+        formatter: (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(0)}`,
       },
-      splitLine: { lineStyle: { color: 'rgba(148,163,184,0.08)' } },
+      splitLine: { lineStyle: { color: '#F1F5F9' } },
     },
     series: [
       {
-        name: '持仓浮盈',
+        name: '累计盈亏',
         type: 'line',
         smooth: true,
         data: pnlValues,
         showSymbol: false,
-        lineStyle: { width: 2.5, color: lineColor },
-        areaStyle: {
-          color: areaTop,
-        },
+        lineStyle: { width: 2, color: lineColor },
+        areaStyle: { color: areaTop },
         markLine: {
           silent: true,
           symbol: 'none',
-          lineStyle: { color: 'rgba(148,163,184,0.25)', type: 'dashed' },
+          lineStyle: { color: '#CBD5E1', type: 'dashed' },
           data: [{ yAxis: 0 }],
         },
       },
@@ -486,12 +2029,35 @@ async function fetchProfitCurve() {
       params.period = profitPeriod.value
     }
     const res = await agentsApi.getProfitCurve(props.agentId, params)
-    profitCurveData.value = (res.points || []).map((p) => ({
-      time: p.time,
-      pnl: parseFloat(p.unrealizedPnl ?? '0'),
-      rate: parseFloat(p.unrealizedPnlRate ?? '0'),
-    }))
-    renderChart()
+    const fallbackInitCap = Number(agent.value?.strategyConfig?.initialCapital ?? 0)
+    profitCurveData.value = (res.points || []).map((p) => {
+      const eq = p.equity != null && p.equity !== '' ? parseFloat(p.equity) : null
+      const cum =
+        p.cumulative != null && p.cumulative !== ''
+          ? parseFloat(p.cumulative)
+          : eq !== null && fallbackInitCap > 0
+            ? eq - fallbackInitCap
+            : parseFloat(p.unrealizedPnl ?? '0')
+      const baseEq = eq !== null && eq - cum > 0 ? eq - cum : fallbackInitCap
+      const cumRate =
+        p.cumulativeRate != null && p.cumulativeRate !== ''
+          ? parseFloat(p.cumulativeRate)
+          : baseEq > 0
+            ? (cum / baseEq) * 100
+            : 0
+      return {
+        time: p.time,
+        cumulative: Number.isFinite(cum) ? cum : 0,
+        cumulativeRate: Number.isFinite(cumRate) ? cumRate : 0,
+        equity: eq !== null && Number.isFinite(eq) ? eq : null,
+        unrealizedPnl: parseFloat(p.unrealizedPnl ?? '0') || 0,
+        unrealizedRate: parseFloat(p.unrealizedPnlRate ?? '0') || 0,
+      }
+    })
+    if (dockTab.value === 'pnlCurve') {
+      await nextTick()
+      renderChart()
+    }
   } catch {
     profitCurveData.value = []
   }
@@ -515,6 +2081,9 @@ async function fetchPositions() {
   try {
     const res = await agentsApi.getPositions(props.agentId)
     positionsList.value = res.list || []
+    if (positionsList.value.length > 0 && dockTab.value === 'history') {
+      dockTab.value = 'positions'
+    }
   } catch {
     positionsList.value = []
   } finally {
@@ -526,12 +2095,31 @@ async function fetchOrders() {
   if (!props.agentId) return
   ordersLoading.value = true
   try {
-    const res = await agentsApi.getOrders(props.agentId, { page: 1, pageSize: 20 })
+    const res = await agentsApi.getOrders(props.agentId, { page: 1, pageSize: 50 })
     ordersList.value = res.list || []
   } catch {
     ordersList.value = []
   } finally {
     ordersLoading.value = false
+  }
+}
+
+async function fetchPositionHistory() {
+  if (!props.agentId) return
+  positionHistoryLoading.value = true
+  try {
+    const res = await agentsApi.getPositionHistory(props.agentId, {
+      limit: 50,
+      onlyAgentSymbols: posHistoryOnlyAgentSymbols.value,
+      onlyAfterAgentStart: posHistoryOnlyAfterAgentStart.value,
+    })
+    positionHistoryList.value = res.list || []
+    posHistoryAgentStartedAt.value = res.agentStartedAt ?? null
+    positionHistoryLoaded.value = true
+  } catch {
+    positionHistoryList.value = []
+  } finally {
+    positionHistoryLoading.value = false
   }
 }
 
@@ -560,13 +2148,6 @@ function onOperationsPeriodChange() {
   fetchOperations()
 }
 
-function onOperationsDateRangeChange(val: [string, string] | null) {
-  if (val && val[0] && val[1]) {
-    operationsPeriod.value = ''
-  }
-  fetchOperations()
-}
-
 async function handleToggle() {
   if (!agent.value) return
   toggleLoading.value = true
@@ -575,7 +2156,7 @@ async function handleToggle() {
     const res = await api(agent.value.id)
     ElMessage.success(res.message ?? (agent.value.status === 'running' ? '已停止' : '已启动'))
     emit('refresh')
-    await fetchAgent()
+    await Promise.all([fetchAgent(), fetchPositionHistory()])
   } catch (e: any) {
     ElMessage.error(e?.message ?? '操作失败')
   } finally {
@@ -583,31 +2164,192 @@ async function handleToggle() {
   }
 }
 
-async function loadAllData() {
-  await fetchAgent()
-  if (agent.value) {
-    await Promise.all([
-      fetchProfitCurve(),
-      fetchPositions(),
-      fetchOrders(),
-      fetchOperations(),
-    ])
+async function fetchLiveStatus() {
+  if (!props.agentId) {
+    liveStatus.value = null
+    return
+  }
+  try {
+    liveStatus.value = await agentsApi.getLiveStatus(props.agentId)
+  } catch {
+    liveStatus.value = null
   }
 }
+
+async function handleCancelOrder(row: OrderListItem) {
+  if (!agent.value) return
+  const oid = String(row.orderId || row.id || '')
+  if (!oid) return
+  try {
+    await ElMessageBox.confirm(
+      `确认撤销 ${row.symbol} ${row.side === 'buy' ? '买入' : '卖出'}委托（数量 ${formatNum(row.quantity)}${row.price ? `，价格 ${formatNum(row.price)}` : ''}）？`,
+      '撤单确认',
+      { type: 'warning', confirmButtonText: '确认撤单', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  cancellingOrderId.value = oid
+  try {
+    await agentsApi.cancelOrder(agent.value.id, {
+      symbol: row.symbol,
+      orderId: oid,
+      instId: row.instId,
+    })
+    ElMessage.success('撤单成功')
+    await Promise.all([fetchOrders(), fetchPositions(), fetchOperations(), warRoomRef.value?.refresh()])
+  } catch (e: any) {
+    ElMessage.error(e?.message ?? '撤单失败')
+  } finally {
+    cancellingOrderId.value = null
+  }
+}
+
+async function handleCancelAllOrders() {
+  if (!agent.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认撤销当前 ${activeOpenOrdersCount.value} 笔全部未成交挂单？`,
+      '一键全撤确认',
+      { type: 'warning', confirmButtonText: '确认全撤', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  cancellingAllOrders.value = true
+  try {
+    const res = await agentsApi.cancelAllOrders(agent.value.id)
+    ElMessage.success(res?.cancelledIds?.length ? `已撤销 ${res.cancelledIds.length} 笔委托` : '无可撤销委托')
+    await Promise.all([fetchOrders(), fetchPositions(), fetchOperations(), warRoomRef.value?.refresh()])
+  } catch (e: any) {
+    ElMessage.error(e?.message ?? '一键撤单失败')
+  } finally {
+    cancellingAllOrders.value = false
+  }
+}
+
+async function handleClosePosition(row: PositionListItem, ratio: number) {
+  if (!agent.value) return
+  const side = row.side === 'short' ? 'short' : 'long'
+  const label = ratio >= 0.999 ? '市价全平' : `市价平仓 ${Math.round(ratio * 100)}%`
+  try {
+    await ElMessageBox.confirm(
+      `确认对 ${row.symbol}（${side === 'long' ? '多仓' : '空仓'}，数量 ${formatNum(row.quantity)}）执行「${label}」？`,
+      `${label}确认`,
+      { type: 'warning', confirmButtonText: `确认${label}`, cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  const key = `${row.symbol}:${side}:${ratio}`
+  closingPositionKey.value = key
+  try {
+    await agentsApi.closePosition(agent.value.id, {
+      symbol: row.symbol,
+      side,
+      ratio,
+    })
+    ElMessage.success(`${label}成功`)
+    await Promise.all([fetchPositions(), fetchOrders(), fetchOperations(), warRoomRef.value?.refresh()])
+  } catch (e: any) {
+    ElMessage.error(e?.message ?? `${label}失败`)
+  } finally {
+    closingPositionKey.value = null
+  }
+}
+
+async function handleEmergencyStopAndClose() {
+  if (!agent.value) return
+  try {
+    await ElMessageBox.confirm(
+      '将立即撤销该 Agent 授权标的全部挂单并按市价平掉全部合约持仓，同时停止 Agent。确认执行？',
+      '急停并平仓确认',
+      { type: 'warning', confirmButtonText: '确认急停平仓', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  emergencyStopping.value = true
+  try {
+    const res = await agentsApi.stop(agent.value.id, { closePositions: true })
+    ElMessage.success(res.message ?? '已急停并平仓')
+    emit('refresh')
+    await loadAllData()
+  } catch (e: any) {
+    ElMessage.error(e?.message ?? '急停平仓失败')
+  } finally {
+    emergencyStopping.value = false
+  }
+}
+
+async function loadAllData() {
+  refreshingAll.value = true
+  positionHistoryLoaded.value = false
+  posHistoryAgentStartedAt.value = null
+  try {
+    await fetchAgent()
+    if (agent.value) {
+      const tasks: Promise<unknown>[] = [
+        fetchLiveStatus(),
+        fetchMissedExecutions(),
+        fetchProfitCurve(),
+        fetchPositions(),
+        fetchOrders(),
+        fetchPositionHistory(),
+        fetchOperations(),
+        warRoomRef.value?.refresh() ?? Promise.resolve(),
+        klineChartRef.value?.refresh() ?? Promise.resolve(),
+      ]
+      await Promise.all(tasks)
+    }
+  } finally {
+    refreshingAll.value = false
+  }
+}
+
+watch(dockTab, async (tab) => {
+  if (tab === 'history' && !positionHistoryLoaded.value && props.agentId) {
+    fetchPositionHistory()
+  }
+  if (tab === 'pnlCurve') {
+    await nextTick()
+    renderChart()
+    chartInstance?.resize()
+  }
+})
+
+watch(workspaceView, async (v) => {
+  if (v === 'desk') {
+    await nextTick()
+    klineChartRef.value?.resize()
+    if (dockTab.value === 'pnlCurve') {
+      chartInstance?.resize()
+    }
+  }
+})
 
 watch(
   () => props.agentId,
   () => {
+    playbookBrief.value = null
+    focusedPlanId.value = null
+    activeChartSymbol.value = ''
     loadAllData()
   },
   { immediate: true }
 )
 
+function handleResize() {
+  chartInstance?.resize()
+  klineChartRef.value?.resize()
+}
+
 onMounted(() => {
-  window.addEventListener('resize', () => chartInstance?.resize())
+  window.addEventListener('resize', handleResize)
 })
 
 onUnmounted(() => {
+  window.removeEventListener('resize', handleResize)
   chartInstance?.dispose()
 })
 
@@ -616,10 +2358,12 @@ defineExpose({ refresh: loadAllData })
 
 <style scoped>
 .agent-monitor {
-  height: 100%;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  gap: 12px;
+  min-height: 100%;
+  max-width: 1760px;
+  margin: 0 auto;
 }
 
 .empty-state {
@@ -628,413 +2372,1701 @@ defineExpose({ refresh: loadAllData })
   align-items: center;
   justify-content: center;
   background: var(--color-bg-card);
-  border-radius: var(--radius-lg);
+  border-radius: 12px;
   border: 1px solid var(--color-border);
+  min-height: 360px;
 }
 
 .loading-wrap {
-  padding: 32px;
-  text-align: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--color-text-muted);
+  font-size: 14px;
 }
 
-.monitor-header {
+/* 1. 紧凑单行指挥栏 */
+.command-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 16px 20px;
+  flex-wrap: nowrap;
+  gap: 10px 12px;
+  padding: 8px 14px;
   background: var(--color-bg-card);
-  border-radius: var(--radius-lg);
   border: 1px solid var(--color-border);
-  margin-bottom: 16px;
-  flex-shrink: 0;
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
 }
 
-.header-left {
+.command-left {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.command-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+@media (max-width: 1180px) {
+  .command-bar {
+    flex-wrap: wrap;
+  }
+  .command-left,
+  .command-right {
+    flex-wrap: wrap;
+  }
+}
+
+.standalone-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .agent-title {
   margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--color-text-primary);
-}
-
-.header-meta {
-  font-size: 13px;
-  color: var(--color-text-muted);
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.metrics-panel {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin-bottom: 16px;
-  flex-shrink: 0;
-}
-
-@media (max-width: 1200px) {
-  .metrics-panel {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-@media (max-width: 768px) {
-  .metrics-panel {
-    grid-template-columns: 1fr;
-  }
-}
-
-.metric-card {
-  padding: 16px 20px;
-  background: var(--color-bg-card);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border);
-}
-
-.metric-label {
-  font-size: 12px;
-  color: var(--color-text-muted);
-  margin-bottom: 6px;
-}
-
-.metric-value {
-  font-size: 24px;
+  font-size: 16px;
   font-weight: 700;
   color: var(--color-text-primary);
-  line-height: 1.2;
 }
 
-.metric-value.text-profit {
-  color: var(--color-profit, #10B981);
-}
-
-.metric-value.text-loss {
-  color: var(--color-loss, #EF4444);
-}
-
-.metric-sub {
-  font-size: 11px;
-  color: var(--color-text-disabled);
-  margin-top: 4px;
-}
-
-.monitor-layout {
-  flex: 1;
-  display: grid;
-  grid-template-columns: 1fr 380px;
-  gap: 16px;
-  min-height: 0;
-  overflow: hidden;
-}
-
-@media (max-width: 1200px) {
-  .monitor-layout {
-    grid-template-columns: 1fr;
-    overflow: auto;
-  }
-}
-
-.left-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.page-card {
-  background: var(--color-bg-card);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border);
-  padding: 16px 20px;
-}
-
-.chart-card {
+.status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   flex-shrink: 0;
 }
 
-.tabs-card {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.status-dot.is-running {
+  background: #16A34A;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.16);
 }
 
-.tabs-card :deep(.el-tabs) {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
+.status-dot.is-stopped {
+  background: #94A3B8;
 }
 
-.tabs-card :deep(.el-tabs__content) {
-  flex: 1;
-  overflow: hidden;
-}
-
-.tabs-card :deep(.el-tab-pane) {
-  height: 100%;
-}
-
-.card-header {
-  display: flex;
+.env-badge {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
 }
 
-.chart-header-left {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  flex-wrap: wrap;
+.env-badge.is-sandbox {
+  background: #FFFBEB;
+  color: #D97706;
+  border: 1px solid #FDE68A;
 }
 
-.chart-latest {
-  font-size: 18px;
+.env-badge.is-live {
+  background: #FEF2F2;
+  color: #DC2626;
+  border: 1px solid #FECACA;
+}
+
+.sniper-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #EEF2FF;
+  color: #4338CA;
+  border: 1px solid #C7D2FE;
+}
+
+.lock-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #FFFBEB;
+  color: #B45309;
+  border: 1px solid #FDE68A;
+  cursor: pointer;
+}
+
+.lock-mode-pill.is-breached {
+  background: #FEF2F2;
+  color: #B91C1C;
+  border-color: #FCA5A5;
+}
+
+.meta-planner {
+  color: #4338CA;
+  font-weight: 600;
+}
+
+.tele-bias-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.tele-bias-pill.is-bullish {
+  background: #DCFCE7;
+  color: #15803D;
+}
+
+.tele-bias-pill.is-bearish {
+  background: #FEE2E2;
+  color: #B91C1C;
+}
+
+.tele-bias-pill.is-neutral {
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.tele-falsif {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #7E22CE;
+}
+
+.maker-mini-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #ECFDF5;
+  color: #047857;
+  border: 1px solid #A7F3D0;
+}
+
+.rail-breach-alert {
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  color: #B91C1C;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.meta-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+}
+
+.meta-item {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.meta-account {
+  color: var(--color-text-secondary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+  flex-shrink: 1;
+}
+
+.meta-warn {
+  color: #D97706;
+  font-weight: 500;
+}
+
+.meta-sep {
+  color: var(--color-border-strong);
+}
+
+.health-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
-.chart-latest-rate {
-  font-size: 14px;
-  font-weight: 500;
-  margin-left: 4px;
-  opacity: 0.85;
+.health-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
-.block-title {
-  margin: 0;
-  font-size: 15px;
+.health-pill.is-ok {
+  background: #F0FDF4;
+  color: #16A34A;
+}
+
+.health-pill.is-warn {
+  background: #FFFBEB;
+  color: #D97706;
+}
+
+.health-pill.is-err {
+  background: #FEF2F2;
+  color: #DC2626;
+}
+
+.segmented-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: #F1F5F9;
+  border: 1px solid var(--color-border);
+  border-radius: 9px;
+  gap: 2px;
+  margin-right: 4px;
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  outline: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
   font-weight: 600;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.seg-btn:hover {
   color: var(--color-text-primary);
 }
 
-.time-filter {
+.seg-btn.is-active {
+  background: #FFFFFF;
+  color: var(--color-primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.seg-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #F1F5F9;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.seg-btn.is-active .seg-count {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.seg-alert-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #DC2626;
+}
+
+.alert-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 2. 极简 4 格核心 KPI 条 */
+.telemetry-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.alert-bell-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #FDE68A;
+  background: #FFFBEB;
+  color: #B45309;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.alert-bell-btn:hover {
+  background: #FEF3C7;
+}
+
+.alert-bell-btn.is-critical {
+  border-color: #FECACA;
+  background: #FEF2F2;
+  color: #DC2626;
+}
+
+.tele-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #475569;
+  background: #F1F5F9;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.rsb-compact-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  font-size: 11.5px;
+  transition: border-color 0.14s ease;
 }
 
-.time-filter :deep(.el-date-editor) {
-  width: 220px;
+.rsb-compact-row.is-clickable {
+  cursor: pointer;
 }
 
-.chart-wrap {
-  height: 240px;
-  width: 100%;
+.rsb-compact-row.is-clickable:hover {
+  border-color: #93C5FD;
 }
 
-.table-wrap {
-  height: 100%;
-  overflow: auto;
-}
-
-.compact-table.el-table :deep(th.el-table__cell),
-.compact-table.el-table :deep(td.el-table__cell) {
-  padding: 10px 12px;
-}
-
-.right-panel {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.operations-card {
+.rsb-compact-text {
   flex: 1;
+  min-width: 0;
+  color: #334155;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rsb-compact-text strong {
+  color: #0F172A;
+  margin-right: 4px;
+}
+
+.tele-cell {
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
+  gap: 3px;
+  border-right: 1px solid var(--color-border-light);
+  min-width: 0;
+}
+
+.tele-cell:last-child {
+  border-right: none;
+}
+
+.tele-cell.is-clickable {
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.tele-cell.is-clickable:hover {
+  background: #F8FAFC;
+}
+
+.tele-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.tele-pct {
+  color: var(--color-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tele-main {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  min-height: 24px;
+}
+
+.tele-val {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--color-text-primary);
+  letter-spacing: -0.02em;
+}
+
+.tele-sub-val {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--color-primary);
+}
+
+.tele-slash {
+  color: var(--color-border-strong);
+  font-size: 13px;
+}
+
+.tele-unit {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-weight: 600;
+}
+
+.tele-foot {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tele-dot {
+  margin: 0 3px;
+}
+
+.tele-progress-wrap {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+}
+
+.tele-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: #F1F5F9;
   overflow: hidden;
 }
 
-.card-header-vertical {
+.tele-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #2563EB;
+  transition: width 0.25s ease;
+}
+
+.engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.engine-pill.is-running {
+  color: #15803D;
+}
+
+.engine-pill.is-stopped {
+  color: #64748B;
+}
+
+.tele-skip-note {
+  color: #15803D;
+  font-weight: 500;
+}
+
+/* 3A. 作战交易台主屏（左 K 线 + 右战术舱） */
+.terminal-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cockpit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 392px;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.cockpit-chart-col {
+  min-width: 0;
+}
+
+.cockpit-side-col {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin-bottom: 12px;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
-.card-header-row {
+.macro-urgent-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  cursor: pointer;
+  transition: background 0.14s ease;
 }
 
-.ops-date-picker.el-date-editor {
-  width: 100% !important;
+.macro-urgent-banner:hover {
+  background: #FEE2E2;
 }
 
-.operations-feed {
+.mub-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mub-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #DC2626;
+  color: #FFFFFF;
+}
+
+.mub-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #991B1B;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mub-time {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #DC2626;
+  font-variant-numeric: tabular-nums;
+}
+
+.surface-card {
+  background: var(--color-bg-card);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card);
+}
+
+.tactical-dock {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: 790px;
+}
+
+.tactical-cio-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border-light);
+  background: #FAFBFD;
+}
+
+.tcb-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tcb-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-text-primary);
+}
+
+.version-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.bias-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+.bias-pill.is-bullish {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.bias-pill.is-bearish {
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.bias-pill.is-neutral {
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.tcb-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.compact-act-btn {
+  padding: 4px 8px !important;
+  height: 26px !important;
+  font-size: 11.5px !important;
+}
+
+.rail-tab-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--color-border-light);
+  background: #FFFFFF;
+}
+
+.rail-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+
+.rail-tab-btn:hover {
+  background: #F1F5F9;
+  color: var(--color-text-primary);
+}
+
+.rail-tab-btn.is-active {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.rail-tab-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  font-variant-numeric: tabular-nums;
+}
+
+.rail-warroom-link {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-primary);
+  cursor: pointer;
+}
+
+.rail-warroom-link:hover {
+  text-decoration: underline;
+}
+
+.rail-scroll-body {
   flex: 1;
   overflow-y: auto;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.operation-card {
-  padding: 12px 14px;
-  background: var(--color-bg-elevated);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+.tactical-oneliner {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #F8FAFC;
+  border: 1px solid var(--color-border-light);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
 }
 
-.op-time {
-  font-size: 12px;
-  color: var(--color-text-muted);
-  padding-bottom: 6px;
-  border-bottom: 1px dashed var(--color-border);
-}
-
-.op-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.op-field {
-  display: flex;
-  gap: 4px;
-  line-height: 1.6;
-}
-
-.op-label {
+.to-tag {
   flex-shrink: 0;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--color-text-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #E2E8F0;
+  color: #334155;
 }
 
-.op-value {
-  font-size: 13px;
-  color: var(--color-text-primary);
-  word-break: break-word;
-}
-
-.op-action-detail {
+.rail-sentinels-box {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
 }
 
-.op-action-segments {
+.rsb-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 2px 0;
+  align-items: center;
+  justify-content: space-between;
 }
 
-.op-seg {
-  font-size: 13px;
+.rsb-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #4338CA;
+}
+
+.rsb-add-link {
+  border: none;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-primary);
+  cursor: pointer;
+  padding: 0;
+}
+
+.rsb-add-link:hover {
+  text-decoration: underline;
+}
+
+.rsb-item {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-border-light);
+  border-left: 3px solid #4F46E5;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.rsb-item.is-armed {
+  border-left-color: #D97706;
+  background: #FFFDF7;
+}
+
+.rsb-item.is-triggered {
+  border-left-color: #16A34A;
+  background: #F0FDF4;
+  border-color: #BBF7D0;
+}
+
+.rsb-item.is-purpose-position_guard {
+  border-left-color: #9333EA;
+}
+
+.rsb-item.is-clickable {
+  cursor: pointer;
+}
+
+.rsb-item.is-clickable:hover {
+  border-color: #A5B4FC;
+}
+
+.rsb-item-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rsb-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #EEF2FF;
+  color: #4338CA;
+}
+
+.rsb-badge.is-armed {
+  background: #D97706;
+  color: #FFFFFF;
+}
+
+.rsb-badge.is-triggered {
+  background: #16A34A;
+  color: #FFFFFF;
+}
+
+.rsb-guard-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #FAF5FF;
+  color: #7E22CE;
+}
+
+.rsb-sym {
+  font-size: 11.5px;
+  font-weight: 700;
   color: var(--color-text-primary);
 }
 
-.op-seg + .op-seg::before {
-  content: ' · ';
-  color: var(--color-text-disabled);
-  margin: 0 4px;
+.rsb-close-btn {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
 }
 
-.op-result {
-  font-size: 12px;
-  font-weight: 500;
-  margin-top: 2px;
+.rsb-close-btn:hover {
+  color: #DC2626;
 }
 
-.op-result--success {
-  color: var(--color-profit, #10B981);
+.rsb-label {
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  line-height: 1.35;
 }
 
-.op-result--partial {
-  color: var(--color-warning, #F59E0B);
+.rsb-hint {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
-.op-result--failed {
-  color: var(--color-loss, #EF4444);
-}
-
-.op-cot-wrap {
-  margin-top: 4px;
-  padding-top: 10px;
-  border-top: 1px solid var(--color-border);
-}
-
-.op-cot-wrap :deep(.el-collapse-item__header) {
-  height: auto;
-  line-height: 1.4;
-  padding: 4px 0;
-  font-size: 12px;
-  color: var(--color-primary);
-}
-
-.chain-of-thought {
-  padding: 10px 12px;
-  background: var(--color-bg-primary);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--color-border);
-}
-
-.cot-step {
-  position: relative;
-  padding: 8px 0 8px 16px;
-  border-left: 2px solid var(--color-border);
-  margin-left: 4px;
-}
-
-.cot-step:last-child {
-  border-left-color: var(--color-primary);
-}
-
-.cot-step-num {
-  font-size: 12px;
-  color: var(--color-primary);
+.rsb-hint.is-triggered {
+  color: #15803D;
   font-weight: 600;
 }
 
-.cot-thought {
-  margin: 4px 0 0;
-  font-size: 13px;
-  color: var(--color-text-primary);
-  line-height: 1.5;
+.rsb-hint.is-ready {
+  color: #1D4ED8;
+  font-weight: 600;
 }
 
+.rsb-hint.is-armed {
+  color: #B45309;
+  font-weight: 600;
+}
+
+.to-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.rail-plans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rail-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 18px 8px;
+  gap: 8px;
+}
+
+/* 操作记录 */
+.ops-period-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ops-period-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.ops-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.op-item {
+  border: 1px solid var(--color-border-light);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: #FAFBFD;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.op-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.op-action-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.op-type-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #F1F5F9;
+  color: #334155;
+}
+
+.op-type-badge.is-open_long,
+.op-type-badge.is-close_short {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.op-type-badge.is-open_short,
+.op-type-badge.is-close_long {
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.op-type-badge.is-cancel_order {
+  background: #FFFBEB;
+  color: #B45309;
+}
+
+.op-symbol {
+  font-weight: 700;
+  color: var(--color-text-primary);
+}
+
+.op-qty,
+.op-price {
+  color: var(--color-text-secondary);
+}
+
+.op-time {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.op-reason {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.op-item-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.op-result-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.op-result-pill.is-success {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.op-result-pill.is-partial {
+  background: #FFFBEB;
+  color: #B45309;
+}
+
+.op-result-pill.is-failed {
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.op-cot-collapse {
+  flex: 1;
+  border: none;
+}
+
+.op-cot-collapse :deep(.el-collapse-item__header) {
+  height: 24px;
+  font-size: 11px;
+  color: var(--color-primary);
+  border: none;
+  background: transparent;
+}
+
+.op-cot-collapse :deep(.el-collapse-item__wrap) {
+  border: none;
+  background: transparent;
+}
+
+.cot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.cot-step {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.cot-step-num {
+  font-weight: 700;
+  color: var(--color-primary);
+}
+
+.cot-thought,
 .cot-conclusion {
-  margin: 4px 0 0;
+  margin: 2px 0 0;
+}
+
+/* 底部全宽执行面板 */
+.bottom-execution-dock {
+  padding: 6px 16px 14px;
+}
+
+.clean-tabs :deep(.el-tabs__header) {
+  margin-bottom: 10px;
+}
+
+.tab-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.tab-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #F1F5F9;
+  color: #64748B;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab-badge.is-accent {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.tab-badge.is-warn {
+  background: #FEF2F2;
+  color: #DC2626;
+}
+
+.sub-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.sub-filter-left,
+.sub-filter-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.history-stats-line {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.muted-tip {
   font-size: 12px;
   color: var(--color-text-muted);
-  padding: 3px 8px;
-  background: rgba(148, 163, 184, 0.06);
-  border-radius: var(--radius-sm);
-  display: inline-block;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.symbol-cell {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.symbol-cell.is-clickable {
+  cursor: pointer;
+}
+
+.symbol-cell.is-clickable:hover .symbol-name {
+  color: var(--color-primary);
+  text-decoration: underline;
+}
+
+.symbol-name {
+  font-weight: 700;
+  color: var(--color-text-primary);
+}
+
+.mini-chip {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.mini-chip--lev {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.mini-chip--algo {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.mini-chip--rest {
+  background: #F5F3FF;
+  color: #6D28D9;
+}
+
+.mini-chip--neutral {
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.dir-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.nowrap-text {
+  white-space: nowrap;
+}
+
+.dir-pill.is-long {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.dir-pill.is-short {
+  background: #FEF2F2;
+  color: #B91C1C;
+}
+
+.stack-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.num-text {
+  font-size: 12.5px;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.num-bold {
+  font-weight: 700;
+}
+
+.sub-num {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tpsl-tp {
+  font-size: 11.5px;
+  color: #16A34A;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tpsl-sl {
+  font-size: 11.5px;
+  color: #DC2626;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-chip {
+  display: inline-flex;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.status-chip.is-open {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.status-chip.is-filled {
+  background: #F0FDF4;
+  color: #15803D;
+}
+
+.status-chip.is-cancelled {
+  background: #F1F5F9;
+  color: #64748B;
+}
+
+/* 浮盈曲线 Tab */
+.pnl-curve-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.pnl-curve-headline {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.chart-headline {
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-headline-rate {
+  font-size: 12px;
+  font-weight: 600;
+  margin-left: 3px;
+}
+
+.pnl-curve-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compact-date-picker {
+  width: 196px !important;
+}
+
+.pnl-chart-wrap {
+  width: 100%;
+  height: 240px;
+}
+
+/* 宏观日历内联网格 */
+.macro-dock-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.macro-dock-card {
+  border: 1px solid var(--color-border-light);
+  border-radius: 8px;
+  padding: 9px 11px;
+  background: #FAFBFD;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.macro-dock-card.is-tier1 {
+  border-left: 3px solid #F59E0B;
+  background: #FFFDF7;
+}
+
+.mdc-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+}
+
+.mdc-cd {
+  font-weight: 700;
+  color: #D97706;
+  font-variant-numeric: tabular-nums;
+}
+
+.mdc-time {
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mdc-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.mdc-nums {
+  display: flex;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mdc-actual {
+  color: #1D4ED8;
+  font-weight: 600;
 }
 
 .text-profit {
-  color: var(--color-profit, #10B981);
+  color: #16A34A;
 }
 
 .text-loss {
-  color: var(--color-loss, #EF4444);
+  color: #DC2626;
+}
+
+.text-warn {
+  color: #D97706;
+}
+
+.text-muted {
+  color: var(--color-text-muted);
+}
+
+.dropdown-danger-item {
+  color: #DC2626 !important;
+}
+
+/* 第一层：顶部执行缺口告警横幅 */
+.missed-top-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: #FFFBEB;
+  border: 1px solid #FCD34D;
+  border-left: 4px solid #D97706;
+}
+
+.missed-top-banner.is-critical {
+  background: #FEF2F2;
+  border-color: #FCA5A5;
+  border-left-color: #DC2626;
+}
+
+.mtb-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mtb-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #D97706;
+  color: #FFFFFF;
+}
+
+.mtb-badge.is-critical {
+  background: #DC2626;
+}
+
+.mtb-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12.5px;
+  color: #78350F;
+  min-width: 0;
+}
+
+.missed-top-banner.is-critical .mtb-summary {
+  color: #7F1D1D;
+}
+
+.mtb-reason {
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.mtb-more {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.mtb-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* 第二层：底部 Dock 未执行提醒审计面板 */
+.tab-badge.is-danger {
+  background: #FEE2E2;
+  color: #DC2626;
+}
+
+.missed-dock-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.mdt-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mdt-unread-check {
+  margin-left: 2px;
+}
+
+.mdt-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.missed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 120px;
+}
+
+.missed-row-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: #FFFFFF;
+  border: 1px solid var(--color-border);
+  border-left: 3px solid #D97706;
+}
+
+.missed-row-card.is-critical {
+  border-left-color: #DC2626;
+  background: #FFFDFD;
+}
+
+.missed-row-card.is-info {
+  border-left-color: #64748B;
+}
+
+.missed-row-card.is-acked {
+  opacity: 0.65;
+  background: #FAFBFD;
+}
+
+.mrc-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mrc-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mrc-sev-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #FEF3C7;
+  color: #B45309;
+}
+
+.mrc-sev-pill.is-critical {
+  background: #FEE2E2;
+  color: #B91C1C;
+}
+
+.mrc-sev-pill.is-info {
+  background: #F1F5F9;
+  color: #475569;
+}
+
+.mrc-src-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #F8FAFC;
+  border: 1px solid var(--color-border-light);
+  color: var(--color-text-muted);
+}
+
+.mrc-sym {
+  font-size: 12px;
+  color: #1D4ED8;
+}
+
+.mrc-title {
+  font-size: 13px;
+  color: var(--color-text-primary);
+}
+
+.mrc-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mrc-expected,
+.mrc-reason {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
+.mrc-reason {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #F8FAFC;
+  color: var(--color-text-primary);
+}
+
+.mrc-field-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.mrc-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mrc-acked-tag {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  padding: 0 6px;
+}
+
+@media (max-width: 1280px) {
+  .telemetry-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tele-cell {
+    border-bottom: 1px solid var(--color-border-light);
+  }
+  .cockpit-grid {
+    grid-template-columns: 1fr;
+  }
+  .tactical-dock {
+    max-height: 460px;
+  }
+}
+
+@media (max-width: 640px) {
+  .telemetry-strip {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

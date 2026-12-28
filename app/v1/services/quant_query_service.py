@@ -324,6 +324,172 @@ class QuantQueryService:
         if not findings: findings.append("未发现可直接确认的异常，需结合最近事件判断是否无信号或风控拒绝")
         return result("scheduler and recent audit evidence", {"findings": findings, "scheduler": status, "evidence": runtime}, warnings=["只读诊断，不触发决策、不重启Agent"])
 
+    @staticmethod
+    def _compact_playbook(pb):
+        out = dict(pb)
+        if isinstance(out.get("chart_snapshots"), list):
+            out["chart_snapshots"] = [
+                {
+                    **fields(snap, ["symbol", "timeframes", "mime_type", "size_bytes", "generated_at"]),
+                    "has_image": bool(snap.get("data_url")),
+                }
+                for snap in out["chart_snapshots"]
+                if isinstance(snap, dict)
+            ]
+        if isinstance(out.get("news_references"), list):
+            out["news_references"] = [
+                {
+                    **fields(ref, ["title", "source", "published_at", "category"]),
+                    "summary": str(ref.get("summary") or "")[:120],
+                }
+                for ref in out["news_references"][:6]
+                if isinstance(ref, dict)
+            ]
+        if isinstance(out.get("macro_calendar_events"), list):
+            out["macro_calendar_events"] = [
+                fields(ev, [
+                    "title", "country_cn", "importance", "is_tier1_crypto_event",
+                    "release_time_bj", "actual", "forecast", "previous", "source",
+                ])
+                for ev in out["macro_calendar_events"][:8]
+                if isinstance(ev, dict)
+            ]
+        if isinstance(out.get("revision_summary"), str):
+            out["revision_summary"] = out["revision_summary"][:600]
+        return out
+
+    async def playbook_latest(self, agent_id):
+        from app.v1.services.playbook_service import PlaybookService
+        ok, items = await PlaybookService().list_playbook_history(self.session, agent_id, self.user_id, limit=1)
+        if not ok:
+            raise ValueError("交易Agent不存在或不可访问")
+        if not items:
+            return result(
+                "stored cio playbook",
+                {"agent_id": agent_id, "has_playbook": False, "playbook": None},
+                warnings=["该交易Agent尚未生成CIO作战剧本；仅只读查询，不触发重新规划"],
+            )
+        return result(
+            "stored cio playbook",
+            {"agent_id": agent_id, "has_playbook": True, "playbook": self._compact_playbook(items[0])},
+            warnings=["已剥离K线截图base64数据以控制体积；只读查询，不触发重估或修改计划"],
+        )
+
+    async def playbook_history(self, agent_id, limit=10):
+        from app.v1.services.playbook_service import PlaybookService
+        ok, items = await PlaybookService().list_playbook_history(self.session, agent_id, self.user_id, limit=limit + 1)
+        if not ok:
+            raise ValueError("交易Agent不存在或不可访问")
+        summaries = []
+        for pb in items[:limit]:
+            plans = pb.get("action_plans") if isinstance(pb.get("action_plans"), list) else []
+            triggers = pb.get("wakeup_triggers") if isinstance(pb.get("wakeup_triggers"), list) else []
+            strategic = pb.get("strategic_view") if isinstance(pb.get("strategic_view"), dict) else {}
+            tactical = pb.get("tactical_view") if isinstance(pb.get("tactical_view"), dict) else {}
+            capital = pb.get("capital_plan") if isinstance(pb.get("capital_plan"), dict) else {}
+            summaries.append({
+                "playbook_id": pb.get("playbook_id"),
+                "version": pb.get("version"),
+                "as_of": pb.get("as_of"),
+                "last_update_scope": pb.get("last_update_scope"),
+                "trigger_reason": pb.get("trigger_reason"),
+                "revision_summary": str(pb.get("revision_summary") or "")[:240],
+                "strategic_bias": strategic.get("bias"),
+                "tactical_bias": tactical.get("bias"),
+                "capital_posture": capital.get("capital_posture"),
+                "action_plan_count": len(plans),
+                "action_plan_symbols": [p.get("symbol") for p in plans[:8] if isinstance(p, dict) and p.get("symbol")],
+                "wakeup_trigger_count": len(triggers),
+            })
+        return result(
+            "stored cio playbook history",
+            {"agent_id": agent_id, "items": summaries, "has_more": len(items) > limit},
+            complete=len(items) <= limit,
+        )
+
+    async def playbook_directives(self, agent_id, only_active=False, limit=20):
+        from app.v1.services.playbook_service import PlaybookService
+        ok, items = await PlaybookService().list_directives(
+            self.session, agent_id, self.user_id, only_active=bool(only_active)
+        )
+        if not ok:
+            raise ValueError("交易Agent不存在或不可访问")
+        return result(
+            "stored committee directives",
+            {
+                "agent_id": agent_id,
+                "only_active": bool(only_active),
+                "items": items[:limit],
+                "total": len(items),
+            },
+            complete=len(items) <= limit,
+            warnings=["只读查询投委会人工指令，不新增或删除指令"],
+        )
+
+    async def playbook_post_mortems(self, agent_id, outcome="all", limit=10):
+        from app.v1.services.playbook_service import PlaybookService
+        ok, rows = await PlaybookService().list_post_mortems(self.session, agent_id, self.user_id, limit=50)
+        if not ok:
+            raise ValueError("交易Agent不存在或不可访问")
+        filtered = rows if outcome == "all" else [r for r in rows if r.get("outcome") == outcome]
+        sliced = filtered[:limit]
+        compact_items = []
+        for r in sliced:
+            item = fields(r, [
+                "review_id", "playbook_version", "action_plan_id", "symbol", "side",
+                "planned_entry", "actual_entry", "planned_sl", "planned_tp1", "planned_tp2",
+                "exit_price", "realized_pnl", "return_pct", "holding_hours",
+                "discipline_score", "plan_adherence", "outcome", "created_at",
+            ])
+            item["summary"] = str(r.get("summary") or "")[:240]
+            item["what_went_well"] = list(r.get("what_went_well") or [])[:4]
+            item["what_went_wrong"] = list(r.get("what_went_wrong") or [])[:4]
+            item["improvement_action"] = str(r.get("improvement_action") or "")[:200]
+            compact_items.append(item)
+        scores = [int(r.get("discipline_score")) for r in sliced if r.get("discipline_score") is not None]
+        stats = {
+            "sample_size": len(sliced),
+            "win_count": sum(1 for r in sliced if r.get("outcome") == "win"),
+            "loss_count": sum(1 for r in sliced if r.get("outcome") == "loss"),
+            "breakeven_count": sum(1 for r in sliced if r.get("outcome") == "breakeven"),
+            "avg_discipline_score": round(sum(scores) / len(scores), 2) if scores else None,
+        }
+        return result(
+            "stored playbook trade post-mortems",
+            {
+                "agent_id": agent_id,
+                "outcome": outcome,
+                "sample_stats": stats,
+                "items": compact_items,
+                "total_matched_in_recent_50": len(filtered),
+            },
+            complete=len(rows) < 50 and len(filtered) <= limit,
+            warnings=["基于最近最多50条已存平仓复盘记录统计，不触发对账校准或重新生成复盘"],
+        )
+
+    async def playbook_lessons(self, agent_id, only_enabled=False, category="all", limit=20):
+        from app.v1.services.playbook_service import PlaybookService
+        ok, rows = await PlaybookService().list_lessons(self.session, agent_id, self.user_id)
+        if not ok:
+            raise ValueError("交易Agent不存在或不可访问")
+        filtered = rows
+        if only_enabled:
+            filtered = [r for r in filtered if r.get("enabled") is True]
+        if category != "all":
+            filtered = [r for r in filtered if r.get("category") == category]
+        return result(
+            "stored agent lessons",
+            {
+                "agent_id": agent_id,
+                "only_enabled": bool(only_enabled),
+                "category": category,
+                "items": filtered[:limit],
+                "total": len(filtered),
+            },
+            complete=len(filtered) <= limit,
+            warnings=["只读查询Agent长期投资纪律与经验库，不修改或新增规则"],
+        )
+
     async def list_news_sources(self, limit=20):
         from app.v1.services.news_intelligence_service import NewsIntelligenceService
         rows, total = await NewsIntelligenceService().get_list(self.session, self.user_id)
@@ -338,6 +504,120 @@ class QuantQueryService:
         if start and end and end < start: raise ValueError("日期范围无效")
         rows, total = await service.list_timeline_items(self.session, agent_id, self.user_id, keyword=keyword, page=page, page_size=limit, time_from=start, time_to=end)
         return result("stored collected news", {"items": [{**row, "source_verified": False} for row in rows], "total": total}, complete=total <= limit, warnings=["已采集的模型整理资讯，原文及真实性未由本工具独立核实"])
+
+    async def macro_economic_calendar(self, lookback_hours=6, lookahead_hours=72, tier1_only=False, limit=20):
+        from trader.playbook.live_news_fetcher import fetch_macro_economic_calendar
+        data = await fetch_macro_economic_calendar(
+            lookback_hours=float(lookback_hours),
+            lookahead_hours=float(lookahead_hours),
+            timeout=7.0,
+        )
+        events = list(data.get("events") or [])
+        if tier1_only:
+            events = [ev for ev in events if ev.get("is_tier1_crypto_event")]
+        succeeded = list(data.get("sources_succeeded") or [])
+        failed_sources = sorted((data.get("sources_failed") or {}).keys())
+        trimmed = []
+        for ev in events[:limit]:
+            item = fields(ev, [
+                "title", "country", "importance", "is_tier1_crypto_event",
+                "release_time_bj", "release_time_utc", "actual", "forecast", "previous", "source",
+            ])
+            foresight = str(ev.get("foresight") or "").strip()
+            if foresight:
+                item["foresight"] = foresight[:160]
+            trimmed.append(item)
+        warnings = []
+        if not succeeded and not trimmed:
+            warnings.append("所有宏观日历公开数据源暂不可用，请勿编造宏观数据或公布时间")
+        elif failed_sources:
+            warnings.append(f"部分宏观日历源未返回（{', '.join(failed_sources)}），结果可能不完整")
+        if len(events) > limit:
+            warnings.append(f"已截断展示前 {limit} 条，共 {len(events)} 条宏观事件")
+        return result(
+            "wallstreetcn and forexfactory macro calendar",
+            {
+                "fetched_at": data.get("fetched_at"),
+                "from_cache": bool(data.get("from_cache")),
+                "windowHours": {"lookback": lookback_hours, "lookahead": lookahead_hours},
+                "tier1Only": bool(tier1_only),
+                "sourcesSucceeded": succeeded,
+                "sourcesFailed": failed_sources,
+                "items": trimmed,
+                "total": len(events),
+            },
+            complete=bool(succeeded) and not failed_sources and len(events) <= limit,
+            warnings=warnings,
+        )
+
+    async def market_fear_greed_index(self):
+        from trader.playbook.live_news_fetcher import fetch_fear_and_greed_index
+        data = await fetch_fear_and_greed_index(timeout=6.0)
+        if not data:
+            return result(
+                "Alternative.me Fear & Greed Index",
+                {"available": False, "index": None},
+                complete=False,
+                warnings=["恐慌贪婪指数公开源暂不可用，请勿猜测当前情绪数值"],
+            )
+        payload = fields(data, ["value", "classification", "classificationCn", "change1d", "history7d", "source", "updatedAt"])
+        return result(
+            "Alternative.me Fear & Greed Index",
+            {"available": True, **payload},
+            complete=True,
+            warnings=["反映加密市场公开情绪指标（0极度恐慌-100极度贪婪），不构成交易建议"],
+        )
+
+    async def live_market_news(self, symbols=None, keyword="", sector="all", limit=10):
+        from trader.playbook.live_news_fetcher import fetch_news_intelligence_feed
+        sectors = () if sector == "all" else (sector,)
+        symbol_codes = ",".join(symbols or ())
+        data = await fetch_news_intelligence_feed(
+            sectors=sectors,
+            custom_keywords=keyword or "",
+            symbol_codes=symbol_codes,
+            max_items=min(max(int(limit) + 5, 10), 30),
+            timeout=8.0,
+        )
+        raw_items = [
+            it for it in (data.get("items") or [])
+            if it.get("eventType") != "macro_calendar"
+        ]
+        succeeded = list(data.get("sources_succeeded") or [])
+        failed_sources = sorted((data.get("sources_failed") or {}).keys())
+        trimmed = []
+        for it in raw_items[:limit]:
+            trimmed.append({
+                "title": str(it.get("title") or "")[:160],
+                "summary": str(it.get("summary") or "")[:200],
+                "sourceName": it.get("sourceName") or "Web",
+                "eventTime": it.get("eventTime"),
+                "sentiment": it.get("sentiment") or "neutral",
+                "importance": it.get("importance") or 1,
+                "relatedSymbols": list(it.get("relatedSymbols") or [])[:6],
+                "sourceUrl": it.get("sourceUrl"),
+                "source_verified": False,
+            })
+        warnings = ["公开媒体实时抓取快讯，情绪标签为规则初判且原文真实性未经独立核实"]
+        if not succeeded and not trimmed:
+            warnings.append("所有实时快讯公开源暂不可用，请勿编造近期新闻")
+        elif failed_sources:
+            warnings.append(f"部分快讯源未返回（{', '.join(failed_sources)}），结果可能不完整")
+        return result(
+            "live multi-source market news",
+            {
+                "fetched_at": data.get("fetched_at"),
+                "sector": sector,
+                "symbols": list(symbols or ()),
+                "keyword": keyword or "",
+                "sourcesSucceeded": succeeded,
+                "sourcesFailed": failed_sources,
+                "items": trimmed,
+                "total": len(raw_items),
+            },
+            complete=bool(succeeded) and not failed_sources and len(raw_items) <= limit,
+            warnings=warnings,
+        )
 
     async def _admin(self):
         from models.inner_models.user_model import UserModel, UserRole

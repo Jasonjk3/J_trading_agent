@@ -48,3 +48,19 @@ def normalize_chat_completions_url(url: str) -> str:
         return normalized_url
 
     return url
+
+
+def normalize_models_url(url: str) -> str:
+    """将 OpenAI 兼容 API 地址规范化为 GET /models 列表端点。"""
+    if not url:
+        return url
+    chat_url = normalize_chat_completions_url(url.strip())
+    if chat_url.endswith("/chat/completions"):
+        return chat_url[: -len("/chat/completions")] + "/models"
+    cleaned = url.strip().rstrip("/")
+    if cleaned.endswith("/models"):
+        return cleaned
+    parsed = urlparse(cleaned)
+    if not parsed.path or parsed.path == "/":
+        return f"{cleaned}/v1/models"
+    return f"{cleaned}/models"

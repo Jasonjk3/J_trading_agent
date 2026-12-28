@@ -21,6 +21,30 @@ from agent_applications.conversation_agents.feishu_assistant_agent import Feishu
 from app.v1.services.chat_service import ChatService
 
 
+async def _bind_default_model(agent, label: str, db) -> bool:
+    """把数据库里的默认模型注入 Agent。
+
+    模型唯一来源是「模型管理」中 is_default=1 的记录；取不到就返回 False，
+    由调用方跳过该 Agent（接口照常启动，可登录后配置模型）。
+    """
+    from app.v1.services.managed_llm_service import resolve_default_llm
+
+    try:
+        async with db.get_session() as session:
+            llm, error, name = await resolve_default_llm(session)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"{label} 读取默认模型异常: {exc}", exc_info=True)
+        return False
+
+    if llm is None:
+        logger.error(f"跳过{label}：{error}")
+        return False
+
+    agent.llm = llm
+    logger.info(f"{label} 已绑定默认模型：{name}")
+    return True
+
+
 async def init_services(app):
     """
     初始化所有服务并挂载到应用状态
@@ -67,12 +91,13 @@ async def init_services(app):
                 message_bus=message_bus
             )
             logger.info(f"创建协调Agent: {coordinator_agent.agent_id}")
-            
-            registered = await agent_registry.register(coordinator_agent)
-            if registered:
-                logger.info(f"协调Agent注册成功: {coordinator_agent.agent_id}, 状态: {coordinator_agent.status}")
-            else:
-                logger.error(f"协调Agent注册失败: {coordinator_agent.agent_id}")
+
+            if await _bind_default_model(coordinator_agent, "协调Agent", db):
+                registered = await agent_registry.register(coordinator_agent)
+                if registered:
+                    logger.info(f"协调Agent注册成功: {coordinator_agent.agent_id}, 状态: {coordinator_agent.status}")
+                else:
+                    logger.error(f"协调Agent注册失败: {coordinator_agent.agent_id}")
         except Exception as e:
             logger.warning(f"创建或注册协调Agent失败: {e}")
 
@@ -91,16 +116,15 @@ async def init_services(app):
                 db_url=DB_URL_XITING_USER_DATA
             )
             logger.info(f"创建飞书助手Agent: {feishu_agent.agent_id}")
-            
-            registered = await agent_registry.register(feishu_agent)
-            if registered:
-                logger.info(f"飞书助手Agent注册成功: {feishu_agent.agent_id}, 状态: {feishu_agent.status}")
-            else:
-                logger.error(f"飞书助手Agent注册失败: {feishu_agent.agent_id}")
-                raise Exception("飞书助手Agent注册失败")
+
+            if await _bind_default_model(feishu_agent, "飞书助手Agent", db):
+                registered = await agent_registry.register(feishu_agent)
+                if registered:
+                    logger.info(f"飞书助手Agent注册成功: {feishu_agent.agent_id}, 状态: {feishu_agent.status}")
+                else:
+                    logger.error(f"飞书助手Agent注册失败: {feishu_agent.agent_id}")
         except Exception as e:
             logger.error(f"创建或注册飞书助手Agent失败: {e}", exc_info=True)
-            raise
 
         # 5. 创建并注册智能助手Agent
         try:
@@ -109,16 +133,15 @@ async def init_services(app):
                 agent_registry=agent_registry  # 传入agent_registry以支持专家模式
             )
             logger.info(f"创建智能助手Agent: {assistant_agent.agent_id}")
-            
-            registered = await agent_registry.register(assistant_agent)
-            if registered:
-                logger.info(f"智能助手Agent注册成功: {assistant_agent.agent_id}, 状态: {assistant_agent.status}")
-            else:
-                logger.error(f"智能助手Agent注册失败: {assistant_agent.agent_id}")
-                raise Exception("智能助手Agent注册失败")
+
+            if await _bind_default_model(assistant_agent, "智能助手Agent", db):
+                registered = await agent_registry.register(assistant_agent)
+                if registered:
+                    logger.info(f"智能助手Agent注册成功: {assistant_agent.agent_id}, 状态: {assistant_agent.status}")
+                else:
+                    logger.error(f"智能助手Agent注册失败: {assistant_agent.agent_id}")
         except Exception as e:
             logger.error(f"创建或注册智能助手Agent失败: {e}", exc_info=True)
-            raise
 
         # 6. 启动其他监控任务
         # 注意：智能体心跳监控已移除，因为智能体是内存对象，不需要心跳
@@ -278,8 +301,9 @@ async def init_services(app):
                 logger.warning("启动数据监控后台任务失败: {}", e, exc_info=True)
 
         # 11. 实盘交易调度器：管理运行中的交易 Agent 定时决策
-        enable_live_trading = os.getenv("ENABLE_LIVE_TRADING_SCHEDULER", "false").lower() == "true"
-        is_sandbox = os.getenv("TRADING_SANDBOX_MODE", "true").lower() == "true"
+        enable_live_trading = os.getenv("ENABLE_LIVE_TRADING_SCHEDULER", "false").strip().lower() in {"true", "1"}
+        from app.v1.services.query_contracts import trading_sandbox_mode
+        is_sandbox = trading_sandbox_mode()
         if enable_live_trading:
             try:
                 from app.v1.services.live_trading_scheduler import (

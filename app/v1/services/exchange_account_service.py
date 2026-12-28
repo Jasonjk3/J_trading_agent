@@ -115,7 +115,8 @@ class ExchangeAccountService:
         passphrase: Optional[str] = None,
         remark: Optional[str] = None,
         read_only: bool = False,
-        enabled: bool = True
+        enabled: bool = True,
+        is_sandbox: bool = False,
     ) -> ExchangeAccountModel:
         """创建交易所账户"""
         encrypted_api_key = self.encrypt(api_key)
@@ -131,7 +132,8 @@ class ExchangeAccountService:
             passphrase=encrypted_passphrase,
             remark=remark,
             read_only=read_only,
-            enabled=enabled
+            enabled=enabled,
+            is_sandbox=bool(is_sandbox),
         )
         return account
     
@@ -145,7 +147,8 @@ class ExchangeAccountService:
         passphrase: Optional[str] = None,
         remark: Optional[str] = None,
         read_only: Optional[bool] = None,
-        enabled: Optional[bool] = None
+        enabled: Optional[bool] = None,
+        is_sandbox: Optional[bool] = None,
     ) -> Optional[ExchangeAccountModel]:
         """更新交易所账户"""
         account = await get_exchange_account_by_id_and_user(session, account_id, user_id)
@@ -165,6 +168,11 @@ class ExchangeAccountService:
             update_data['read_only'] = read_only
         if enabled is not None:
             update_data['enabled'] = enabled
+        if is_sandbox is not None:
+            new_sb = bool(is_sandbox)
+            if new_sb != bool(getattr(account, 'is_sandbox', False)):
+                update_data['is_sandbox'] = new_sb
+                update_data['bind_status'] = BindStatus.NEVER
         
         if not update_data:
             return account
@@ -199,7 +207,11 @@ class ExchangeAccountService:
         passphrase = self.decrypt(account.passphrase) if account.passphrase else None
         
         try:
-            success, message = await self._verify_okx(api_key, api_secret, passphrase)
+            from app.v1.services.query_contracts import resolve_account_is_sandbox
+            is_sandbox = resolve_account_is_sandbox(account)
+            success, message = await self._verify_okx(
+                api_key, api_secret, passphrase, is_sandbox=is_sandbox
+            )
             
             new_status = BindStatus.SUCCESS if success else BindStatus.FAILED
             await update_bind_status(
@@ -224,24 +236,35 @@ class ExchangeAccountService:
         self,
         api_key: str,
         api_secret: str,
-        passphrase: Optional[str]
+        passphrase: Optional[str],
+        *,
+        is_sandbox: Optional[bool] = None,
     ) -> Tuple[bool, str]:
         """验证OKX连接"""
         if not passphrase:
             return False, "OKX需要提供Passphrase"
         
         try:
+            from app.v1.services.query_contracts import trading_sandbox_mode
             from lib.okx.okx_api import ApiService
+
+            effective_sandbox = trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox)
             client = ApiService(
                 API_KEY=api_key,
                 SECRET_KEY=api_secret,
-                PASSPHRASE=passphrase
+                PASSPHRASE=passphrase,
+                IS_SANDBOX=effective_sandbox,
             )
             await client.get_account_balance()
-            return True, "连接成功"
+            return True, f"连接成功（{'OKX 模拟盘' if effective_sandbox else 'OKX 实盘'}）"
         except Exception as e:
             error_msg = str(e)
             logger.error(f"OKX验证失败: {error_msg}")
+            if "50101" in error_msg or "does not match current environment" in error_msg:
+                from app.v1.services.query_contracts import trading_sandbox_mode
+                effective_sandbox = trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox)
+                env_name = "OKX 模拟盘" if effective_sandbox else "OKX 实盘"
+                return False, f"API Key 与所选账户环境不匹配：当前勾选的是「{env_name}」，请核对 API Key 类型或切换账户环境"
             if "Invalid API-Key" in error_msg or "50111" in error_msg:
                 return False, "API Key无效"
             elif "Invalid Sign" in error_msg or "50113" in error_msg:
@@ -255,6 +278,7 @@ class ExchangeAccountService:
     
     def model_to_response(self, account: ExchangeAccountModel) -> dict:
         """将模型转换为响应格式"""
+        is_sb = bool(getattr(account, "is_sandbox", False))
         return {
             "id": account.id,
             "exchange": account.exchange.value,
@@ -263,6 +287,8 @@ class ExchangeAccountService:
             "lastVerifiedAt": account.last_verified_at.isoformat() if account.last_verified_at else None,
             "enabled": account.enabled,
             "readOnly": account.read_only,
+            "isSandbox": is_sb,
+            "environment": "sandbox" if is_sb else "live",
             "apiKeyMasked": account.get_api_key_masked(),
             "hasPassphrase": account.has_passphrase,
             "createdAt": account.created_at.isoformat(),

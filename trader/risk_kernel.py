@@ -23,13 +23,13 @@ class HardRiskPolicy:
     allowed_symbols: Sequence[str] = field(default_factory=tuple)
     allowed_directions: Sequence[str] = ("long", "short")
     min_order_notional: Decimal = Decimal("10")
-    max_order_notional: Decimal = Decimal("1000")
-    max_order_margin: Decimal = Decimal("1000")
+    max_order_notional: Optional[Decimal] = None
+    max_order_margin: Optional[Decimal] = None
     max_margin_usage_pct: Decimal = Decimal("30")
     max_symbol_exposure_pct: Decimal = Decimal("30")
     max_gross_exposure_pct: Decimal = Decimal("30")
-    max_risk_per_trade_pct: Decimal = Decimal("0.5")
-    max_portfolio_risk_pct: Decimal = Decimal("1.5")
+    max_risk_per_trade_pct: Optional[Decimal] = None
+    max_portfolio_risk_pct: Optional[Decimal] = None
     max_drawdown_pct: Decimal = Decimal("8")
     min_leverage: Decimal = Decimal("1")
     max_leverage: Decimal = Decimal("5")
@@ -60,9 +60,13 @@ class HardRiskPolicy:
 
         default_margin_usage = _decimal(config.get("maxPositionRatio"), "30")
         trading_style = str(config.get("tradingStyle") or "balanced").lower()
+        raw_max_leverage = raw.get("maxLeverage")
+        resolved_max_leverage = (
+            raw_max_leverage if raw_max_leverage is not None else config.get("maxLeverage")
+        )
         configured_max_leverage = max(
             Decimal("1"),
-            _decimal(raw.get("maxLeverage", config.get("maxLeverage")), "5"),
+            _decimal(resolved_max_leverage, "5"),
         )
         min_leverage = Decimal("2") if trading_style == "aggressive" else Decimal("1")
         max_leverage = (
@@ -70,19 +74,30 @@ class HardRiskPolicy:
             if trading_style == "conservative"
             else configured_max_leverage
         )
-        max_order_margin = _decimal(
-            raw.get("maxOrderMarginUSDT", config.get("maxOrderAmount")), "1000"
-        )
+        def _opt_pos_dec(val: Any) -> Optional[Decimal]:
+            if val is None or str(val).strip() == "":
+                return None
+            d = _decimal(val, "0")
+            return d if d > 0 else None
+
+        max_order_margin = _opt_pos_dec(raw.get("maxOrderMarginUSDT"))
+        max_order_notional = _opt_pos_dec(raw.get("maxOrderNotionalUSDT"))
+        if max_order_notional is None and max_order_margin is not None:
+            max_order_notional = max_order_margin * max_leverage
         default_gross_exposure = default_margin_usage * max_leverage
+        raw_min_notional = raw.get("minOrderNotionalUSDT")
+        resolved_min_notional = (
+            raw_min_notional if raw_min_notional is not None else config.get("minOrderAmount")
+        )
+        raw_protective_stop = raw.get("requireProtectiveStop")
+        require_protective_stop = (
+            True if raw_protective_stop is None else bool(raw_protective_stop)
+        )
         return cls(
             allowed_symbols=tuple(raw.get("allowedSymbols") or config.get("symbols") or ()),
             allowed_directions=directions,
-            min_order_notional=_decimal(
-                raw.get("minOrderNotionalUSDT", config.get("minOrderAmount")), "10"
-            ),
-            max_order_notional=_decimal(
-                raw.get("maxOrderNotionalUSDT"), str(max_order_margin * max_leverage)
-            ),
+            min_order_notional=_decimal(resolved_min_notional, "10"),
+            max_order_notional=max_order_notional,
             max_order_margin=max_order_margin,
             max_margin_usage_pct=_decimal(
                 raw.get("maxMarginUsagePct"), str(default_margin_usage)
@@ -93,12 +108,12 @@ class HardRiskPolicy:
             max_gross_exposure_pct=_decimal(
                 raw.get("maxGrossExposurePct"), str(default_gross_exposure)
             ),
-            max_risk_per_trade_pct=_decimal(raw.get("maxRiskPerTradePct"), "0.5"),
-            max_portfolio_risk_pct=_decimal(raw.get("maxPortfolioRiskPct"), "1.5"),
+            max_risk_per_trade_pct=_opt_pos_dec(raw.get("maxRiskPerTradePct")),
+            max_portfolio_risk_pct=_opt_pos_dec(raw.get("maxPortfolioRiskPct")),
             max_drawdown_pct=_decimal(raw.get("maxDrawdownPct"), "8"),
             min_leverage=min_leverage,
             max_leverage=max_leverage,
-            require_protective_stop=bool(raw.get("requireProtectiveStop", True)),
+            require_protective_stop=require_protective_stop,
             kill_switch=bool(raw.get("killSwitch", False)),
             version=str(raw.get("version") or "hard-risk-v1"),
         )
@@ -165,9 +180,16 @@ class RiskKernel:
         return list(getter() or []) if callable(getter) else []
 
     @staticmethod
-    def _position(account: Any, symbol: str) -> Any:
+    def _position(account: Any, symbol: str, side: Optional[str] = None) -> Any:
         getter = getattr(account, "get_position", None)
-        return getter(symbol) if callable(getter) else None
+        if not callable(getter):
+            return None
+        if side is not None:
+            try:
+                return getter(symbol, side=side)
+            except TypeError:
+                pass
+        return getter(symbol)
 
     @staticmethod
     def _position_value(position: Any, prices: Dict[str, Any]) -> Decimal:
@@ -234,7 +256,7 @@ class RiskKernel:
         order_type = str(decision.get("order_type") or "market").lower()
         price = (
             _decimal(decision.get("limit_price"))
-            if order_type == "limit"
+            if order_type in {"limit", "post_only"}
             else market_price
         )
         if price <= 0:
@@ -253,7 +275,7 @@ class RiskKernel:
                     "回撤加仓价格必须位于趋势主动首仓现价的回撤方向",
                     "limit_price",
                 )
-        position = self._position(account, symbol)
+        position = self._position(account, symbol, side=side)
         if action in self.EXIT_ACTIONS:
             if position is None or str(getattr(position, "side", "")).lower() != side:
                 return self._reject("position_not_found", "没有与动作方向匹配的可管理持仓")
@@ -320,10 +342,11 @@ class RiskKernel:
             Decimal("0"),
         )
 
-        caps = [
-            self.policy.max_order_notional,
-            self.policy.max_order_margin * approved_leverage,
-        ]
+        caps: List[Decimal] = []
+        if self.policy.max_order_notional is not None:
+            caps.append(self.policy.max_order_notional)
+        if self.policy.max_order_margin is not None:
+            caps.append(self.policy.max_order_margin * approved_leverage)
         caps.append(max(Decimal("0"), equity * self.policy.max_gross_exposure_pct / 100 - gross_before))
         caps.append(max(Decimal("0"), equity * self.policy.max_symbol_exposure_pct / 100 - symbol_before))
         remaining_margin = max(
@@ -336,21 +359,51 @@ class RiskKernel:
         stop = _decimal(plan.get("stop_loss_price"))
         if self.policy.require_protective_stop and stop <= 0:
             return self._reject("protective_stop_required", "新增风险动作必须声明保护性止损", "stop_loss_price")
+
+        # 浮盈滚仓（add_long / add_short 同步收紧全仓止损）：精准核算新合并止损下的已锁定浮盈安全垫，
+        # 避免把旧宽止损误算作组合未保护风险，同时仍严守杠杆、保证金率、总敞口与回撤硬上限。
+        is_scale_in = (
+            action in {"add_long", "add_short"}
+            and position is not None
+            and str(getattr(position, "side", "")).lower() == side
+            and str(decision.get("execution_role") or "").lower() == "playbook_scale_in"
+        )
+        locked_profit_cushion = Decimal("0")
+        old_pos_portfolio_risk = Decimal("0")
+        if is_scale_in and stop > 0:
+            pos_entry = _decimal(getattr(position, "entry_price", 0))
+            pos_qty_cur = abs(_decimal(getattr(position, "quantity", 0)))
+            if pos_entry > 0 and pos_qty_cur > 0:
+                if side == "long":
+                    pnl_at_new_sl = (stop - pos_entry) * pos_qty_cur
+                else:
+                    pnl_at_new_sl = (pos_entry - stop) * pos_qty_cur
+                if pnl_at_new_sl > 0:
+                    locked_profit_cushion = pnl_at_new_sl
+                old_stop = self._position_stop(position)
+                if old_stop is not None:
+                    old_pos_portfolio_risk = abs(market_price - old_stop) * pos_qty_cur
+
         if stop > 0:
             valid_stop = (side == "long" and stop < price) or (side == "short" and stop > price)
             if not valid_stop:
                 return self._reject("invalid_stop_side", "止损价格位于错误方向", "stop_loss_price")
-            risk_per_unit = abs(price - stop)
-            risk_cap = equity * self.policy.max_risk_per_trade_pct / Decimal("100")
-            if risk_per_unit > 0:
-                caps.append(risk_cap / risk_per_unit * price)
+            if self.policy.max_risk_per_trade_pct is not None:
+                risk_per_unit = abs(price - stop)
+                risk_cap = equity * self.policy.max_risk_per_trade_pct / Decimal("100")
+                effective_risk_cap = risk_cap + locked_profit_cushion
+                if risk_per_unit > 0:
+                    caps.append(effective_risk_cap / risk_per_unit * price)
 
         current_portfolio_risk = self._portfolio_risk(account, prices)
-        if stop > 0:
+        if is_scale_in and locked_profit_cushion > 0:
+            current_portfolio_risk = max(Decimal("0"), current_portfolio_risk - old_pos_portfolio_risk)
+        if stop > 0 and self.policy.max_portfolio_risk_pct is not None:
             remaining_portfolio_risk = max(
                 Decimal("0"),
                 equity * self.policy.max_portfolio_risk_pct / Decimal("100")
-                - current_portfolio_risk,
+                - current_portfolio_risk
+                + locked_profit_cushion,
             )
             risk_per_unit = abs(price - stop)
             if risk_per_unit > 0:

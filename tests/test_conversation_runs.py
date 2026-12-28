@@ -327,7 +327,7 @@ def test_assistant_model_metadata_filters_private_inactive_and_shadowed_configs(
                 assert "private-value" not in response.text
                 capability = await client.get("/v1/chat/tools")
                 names = {item["name"] for item in capability.json()["data"]["items"]}
-                assert len(names) == 48 and "list_positions" in names and "monitor_tasks" not in names
+                assert len(names) == 56 and "list_positions" in names and "monitor_tasks" not in names
                 assert "parameters" not in capability.text and "private-value" not in capability.text
         finally:
             await db.engine.dispose()

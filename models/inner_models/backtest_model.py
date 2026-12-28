@@ -61,7 +61,7 @@ class BacktestTaskModel(Base):
     symbols = Column(JSON, default=list, comment="交易对列表")
     interval = Column(
         SQLEnum(KlineInterval, values_callable=lambda x: [e.value for e in x]),
-        default=KlineInterval.M15,
+        default=KlineInterval.H1,
         comment="K线周期"
     )
     start_time = Column(DateTime, nullable=False, comment="回测开始时间")
@@ -69,8 +69,8 @@ class BacktestTaskModel(Base):
     initial_capital = Column(DECIMAL(20, 2), nullable=False, comment="初始资金(USDT)")
     
     # 费用配置
-    maker_fee = Column(DECIMAL(10, 4), default=Decimal('0.1'), comment="Maker手续费率(%)")
-    taker_fee = Column(DECIMAL(10, 4), default=Decimal('0.1'), comment="Taker手续费率(%)")
+    maker_fee = Column(DECIMAL(10, 4), default=Decimal('0.02'), comment="Maker手续费率(%)")
+    taker_fee = Column(DECIMAL(10, 4), default=Decimal('0.05'), comment="Taker手续费率(%)")
     slippage = Column(DECIMAL(10, 4), default=Decimal('0.05'), comment="滑点(%)")
     
     # 回测结果统计

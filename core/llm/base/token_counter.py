@@ -53,12 +53,13 @@ class TokenCounter:
     CHAR_TO_TOKEN_RATIO_CJK = 1.5  # 中日韩字符
     CHAR_TO_TOKEN_RATIO_LATIN = 4.0  # 拉丁字符（英文等）
     
-    def __init__(self, default_model: str = "gpt-4o"):
+    def __init__(self, default_model: str = ""):
         """
         初始化 Token 计数器
         
         Args:
-            default_model: 默认模型名称，用于选择编码方式
+            default_model: 默认模型名称，仅用于选择 tiktoken 编码方式；
+                留空时按字符估算（不再指向任何"默认模型"）
         """
         self.default_model = default_model
         self._encoders = {}  # 缓存编码器

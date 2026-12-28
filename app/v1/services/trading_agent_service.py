@@ -4,7 +4,7 @@
 交易 Agent 服务
 """
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Tuple, Dict, Any
 
 from app.v1.services.trading_analysis_context_service import build_trading_analysis_context
@@ -34,6 +34,7 @@ from app.v1.crud.trading_agent_crud import (
     update_trading_agent,
     delete_trading_agent,
     update_trading_agent_status,
+    set_trading_agent_pinned,
     count_trading_agents,
     get_agent_operations,
     count_agent_operations,
@@ -122,6 +123,19 @@ class TradingAgentService:
             ],
         }
     
+    async def _validate_exchange_account_ownership(
+        self,
+        session: AsyncSession,
+        user_id: str,
+        exchange_account_id: Optional[str],
+    ) -> None:
+        if not exchange_account_id:
+            return
+        from app.v1.crud.exchange_account_crud import get_exchange_account_by_id
+        account = await get_exchange_account_by_id(session, exchange_account_id)
+        if not account or account.user_id != user_id:
+            raise ValueError("交易所账户不存在或不属于当前用户")
+
     async def create(
         self,
         session: AsyncSession,
@@ -133,6 +147,7 @@ class TradingAgentService:
         remark: Optional[str] = None
     ) -> TradingAgentModel:
         """创建交易 Agent"""
+        await self._validate_exchange_account_ownership(session, user_id, exchange_account_id)
         agent = await create_trading_agent(
             session=session,
             user_id=user_id,
@@ -161,6 +176,8 @@ class TradingAgentService:
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
             return None
+        if exchange_account_id is not None:
+            await self._validate_exchange_account_ownership(session, user_id, exchange_account_id)
         
         update_data = {}
         if name is not None:
@@ -200,14 +217,34 @@ class TradingAgentService:
         if result:
             logger.info(f"删除交易 Agent: {agent_id}")
         return result
+
+    async def set_pinned(
+        self,
+        session: AsyncSession,
+        agent_id: str,
+        user_id: str,
+        pinned: bool = True,
+    ) -> Optional[TradingAgentModel]:
+        """置顶或取消置顶交易 Agent（设为默认进入的 Agent）"""
+        agent = await set_trading_agent_pinned(
+            session=session,
+            agent_id=agent_id,
+            user_id=user_id,
+            pinned=pinned,
+        )
+        if agent:
+            logger.info(f"{'置顶' if pinned else '取消置顶'}交易 Agent: {agent_id}, 用户: {user_id}")
+        return agent
     
     async def start(
         self,
         session: AsyncSession,
         agent_id: str,
-        user_id: str
+        user_id: str,
+        *,
+        register_scheduler: bool = True,
     ) -> Tuple[bool, str]:
-        """启动交易 Agent"""
+        """启动交易 Agent（调用方在 commit 后可调用 register_started_agent 避免事务可见性竞态）。"""
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
             return False, "Agent 不存在"
@@ -220,20 +257,30 @@ class TradingAgentService:
         
         from app.v1.crud.exchange_account_crud import get_exchange_account_by_id
         exchange_account = await get_exchange_account_by_id(session, agent.exchange_account_id)
-        if not exchange_account:
-            return False, "绑定的交易所账户不存在"
+        if not exchange_account or exchange_account.user_id != user_id:
+            return False, "绑定的交易所账户不存在或不属于当前用户"
         
         if not exchange_account.enabled:
             return False, "交易所账户已禁用"
         
         if exchange_account.read_only:
             return False, "交易所账户为只读模式，无法进行实盘交易"
+
+        cfg = agent.strategy_config or {}
+        from decision.types import resolve_decision_mode
+        if resolve_decision_mode(cfg) == "trader":
+            from app.v1.services.managed_llm_service import build_decision_llm
+            llm, _, _ = await build_decision_llm(
+                session, cfg, agent_llm_model_id=agent.llm_model_id
+            )
+            if llm is None:
+                return False, "决策 LLM 模型不可用，请先在策略或 Agent 中选择有效的托管模型"
         
         await update_trading_agent_status(
             session=session,
             agent_id=agent_id,
             status=TradingAgentStatus.RUNNING,
-            last_run_at=datetime.now()
+            last_run_at=datetime.now(timezone.utc).replace(tzinfo=None)
         )
         
         await create_agent_operation(
@@ -244,15 +291,27 @@ class TradingAgentService:
             result=OperationResult.SUCCESS,
         )
         
+        if register_scheduler:
+            await self.register_started_agent(agent_id)
+        
+        return True, "Agent 已启动"
+
+    async def register_started_agent(self, agent_id: str) -> None:
+        """在 DB 事务提交后再注册到实盘调度器，确保新会话立即可见 RUNNING 状态。"""
         from app.v1.services.live_trading_scheduler import get_live_trading_scheduler
         scheduler = get_live_trading_scheduler()
         if scheduler and scheduler.is_running:
-            await scheduler.add_agent(agent_id)
-            logger.info(f"启动交易 Agent 并加入调度器: {agent_id}")
+            added = await scheduler.add_agent(agent_id)
+            logger.info(f"启动交易 Agent 并加入调度器: {agent_id}, added={added}")
         else:
             logger.info(f"启动交易 Agent (调度器未运行): {agent_id}")
-        
-        return True, "Agent 已启动"
+
+    async def notify_agent_config_updated(self, agent_id: str) -> None:
+        """在 DB 事务提交后热更新正在运行中的 Agent 配置。"""
+        from app.v1.services.live_trading_scheduler import get_live_trading_scheduler
+        scheduler = get_live_trading_scheduler()
+        if scheduler and scheduler.is_running:
+            await scheduler.reload_agent(agent_id)
     
     async def stop(
         self,
@@ -262,61 +321,81 @@ class TradingAgentService:
         close_positions: bool = False
     ) -> Tuple[bool, str]:
         """
-        停止交易 Agent
-        
-        Args:
-            session: 数据库会话
-            agent_id: Agent ID
-            user_id: 用户 ID
-            close_positions: 是否平掉所有持仓
+        停止交易 Agent。
+        当 close_positions=True 时，无论调度器是否在运行，均直接执行撤单与合约全平，并如实汇报平仓结果。
         """
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
             return False, "Agent 不存在"
         
-        if agent.status == TradingAgentStatus.STOPPED:
+        if agent.status == TradingAgentStatus.STOPPED and not close_positions:
             return False, "Agent 已停止"
         
         from app.v1.services.live_trading_scheduler import get_live_trading_scheduler
         scheduler = get_live_trading_scheduler()
-        
-        if close_positions and scheduler:
-            runner_status = scheduler.get_agent_status(agent_id)
-            if runner_status:
+
+        if scheduler and scheduler.is_running:
+            await scheduler.remove_agent(agent_id)
+
+        close_errors: List[str] = []
+        closed_any = False
+        if close_positions:
+            if not agent.exchange_account_id:
+                close_errors.append("Agent 未绑定交易所账户，无法平仓")
+            else:
                 try:
                     from app.v1.services.live_trading_executor import create_live_executor
                     executor = await create_live_executor(session, agent)
-                    
                     cfg = agent.strategy_config or {}
-                    symbols = cfg.get("symbols", [])
-                    
+                    symbols = list(cfg.get("symbols") or [])
+                    # 同时检查账户上可能存在的未列入 symbols 的持仓不做误平，只处理本 Agent 授权标的
                     for symbol in symbols:
-                        await executor.cancel_all_pending_orders(symbol)
-                        await executor.close_all_positions(symbol)
-                    
-                    logger.info(f"Agent {agent_id} 已撤销订单并平仓")
-                except Exception as e:
-                    logger.error(f"Agent {agent_id} 平仓失败: {e}")
-        
-        if scheduler and scheduler.is_running:
-            await scheduler.remove_agent(agent_id)
-        
+                        try:
+                            await executor.cancel_all_pending_orders(symbol)
+                        except Exception as exc:
+                            close_errors.append(f"{symbol} 撤单失败: {exc}")
+                        try:
+                            results, errs = await executor.close_all_positions(symbol)
+                            if results:
+                                closed_any = True
+                            close_errors.extend(errs)
+                        except Exception as exc:
+                            close_errors.append(f"{symbol} 平仓失败: {exc}")
+                    await executor.save_runtime_state(session)
+                except Exception as exc:
+                    close_errors.append(f"平仓初始化失败: {exc}")
+                    logger.error(f"Agent {agent_id} 平仓失败: {exc}")
+
         await update_trading_agent_status(
             session=session,
             agent_id=agent_id,
             status=TradingAgentStatus.STOPPED
         )
-        
+
+        if close_positions and close_errors:
+            err_msg = "; ".join(close_errors)
+            await create_agent_operation(
+                session=session,
+                agent_id=agent_id,
+                operation_type=OperationType.OTHER,
+                reason=f"Agent 停止（平仓部分/全部失败）: {err_msg}",
+                result=OperationResult.FAILED,
+                error_message=err_msg,
+            )
+            logger.error(f"停止交易 Agent {agent_id} 但平仓存在失败: {err_msg}")
+            return False, f"Agent 已停止，但平仓未完全成功，请立即在交易所核查: {err_msg}"
+
+        reason_suffix = " (已撤单并平仓)" if close_positions else ""
         await create_agent_operation(
             session=session,
             agent_id=agent_id,
             operation_type=OperationType.OTHER,
-            reason=f"Agent 停止{' (已平仓)' if close_positions else ''}",
+            reason=f"Agent 停止{reason_suffix}",
             result=OperationResult.SUCCESS,
         )
-        
-        logger.info(f"停止交易 Agent: {agent_id}")
-        return True, "Agent 已停止"
+
+        logger.info(f"停止交易 Agent: {agent_id}, close_positions={close_positions}, closed_any={closed_any}")
+        return True, f"Agent 已停止{reason_suffix}"
     
     async def update_strategy_config(
         self,
@@ -364,15 +443,31 @@ class TradingAgentService:
         session: AsyncSession,
         agent_id: str,
         user_id: str,
-        period: Optional[str] = None
+        period: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> List[AgentProfitRecordModel]:
-        """获取收益曲线"""
+        """获取收益曲线（支持 all/1d/7d/30d/90d 或自定义起止日期 YYYY-MM-DD）"""
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
             return []
-        
-        start_time = None
-        if period:
+
+        start_time: Optional[datetime] = None
+        end_time: Optional[datetime] = None
+        if start_date or end_date:
+            if start_date:
+                try:
+                    start_time = datetime.strptime(start_date.strip()[:10], "%Y-%m-%d")
+                except ValueError:
+                    start_time = None
+            if end_date:
+                try:
+                    end_time = datetime.strptime(end_date.strip()[:10], "%Y-%m-%d").replace(
+                        hour=23, minute=59, second=59
+                    )
+                except ValueError:
+                    end_time = None
+        elif period and period != "all":
             from datetime import timedelta
             now = datetime.now()
             period_map = {
@@ -383,11 +478,12 @@ class TradingAgentService:
             }
             if period in period_map:
                 start_time = now - period_map[period]
-        
+
         records = await get_agent_profit_records(
             session=session,
             agent_id=agent_id,
-            start_time=start_time
+            start_time=start_time,
+            end_time=end_time,
         )
         return records
 
@@ -450,18 +546,25 @@ class TradingAgentService:
         
         try:
             from app.v1.services.live_trading_executor import create_live_executor
-            executor = await create_live_executor(session, agent)
+            executor = await create_live_executor(session, agent, allow_read_only=True)
             
             cfg = agent.strategy_config or {}
             symbols = cfg.get("symbols", [])
             
-            snapshot = await executor.get_account_snapshot(symbols)
+            snapshot = await executor.get_account_snapshot(
+                symbols,
+                session=session,
+                fetch_klines=False,
+                maintain_orders=False,
+            )
             
             return {
                 "timestamp": snapshot.timestamp.isoformat(),
                 "equity": str(snapshot.equity),
                 "availableBalance": str(snapshot.available_balance),
+                "peakEquity": str(snapshot.peak_equity),
                 "positions": snapshot.positions,
+                "pendingOrders": snapshot.pending_orders,
                 "prices": {k: str(v) for k, v in snapshot.prices.items()},
             }
         except Exception as e:
@@ -475,10 +578,7 @@ class TradingAgentService:
         user_id: str
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
-        手动触发一次交易决策并经过实际执行路径；不是只读分析。
-        
-        Returns:
-            (是否成功, 消息, 决策结果)
+        手动触发一次交易决策并经过实际执行路径（与后台调度器共用单 Agent 互斥锁）。
         """
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
@@ -486,116 +586,162 @@ class TradingAgentService:
         
         if agent.status != TradingAgentStatus.RUNNING:
             return False, "Agent 未运行", None
-        
-        try:
-            from app.v1.services.live_trading_executor import create_live_executor
-            from agent_applications.service_agents.trading_decision_agent import TradingDecisionAgent
-            from app.v1.services.managed_llm_service import build_decision_llm
-            from decision.rule_context_builder import build_rule_decision_context
-            from decision.types import resolve_decision_mode
-            from trader.event_store import SqlTraderEventStore
-            from trader.state_store import SqlTraderStateStore
-            
-            executor = await create_live_executor(session, agent)
-            
-            cfg = agent.strategy_config or {}
-            symbols = cfg.get("symbols", [])
-            decision_mode = resolve_decision_mode(cfg)
-            
-            account_snapshot = await executor.get_account_snapshot(symbols)
-            live_account = executor.build_live_account(account_snapshot)
-            market_snapshot = executor.build_market_snapshot(account_snapshot)
-            
-            if decision_mode == "rule":
-                analysis_context = build_rule_decision_context(
-                    market_snapshot,
-                    cfg,
-                    symbols,
-                )
-            else:
-                analysis_context = await build_trading_analysis_context(
-                    session=session,
-                    user_id=user_id,
-                    strategy_config=cfg,
-                    symbols=symbols,
-                    as_of=datetime.now(),
-                    market_snapshot=market_snapshot,
-                )
-                analysis_context["open_orders"] = list(
-                    account_snapshot.pending_orders or []
-                )
-            
-            llm = None
-            managed_model_id = None
-            managed_model_name = None
-            if decision_mode == "trader":
-                llm, managed_model_id, managed_model_name = await build_decision_llm(
-                    session,
-                    cfg,
-                    agent_llm_model_id=agent.llm_model_id,
-                )
-                if managed_model_id is not None:
-                    cfg = dict(cfg)
-                    cfg["_managedDecisionLlmModelId"] = managed_model_id
-                    cfg["_managedDecisionLlmModelName"] = managed_model_name
 
-                cfg = dict(cfg)
-                trader_config = dict(cfg.get("traderConfig") or {})
-                trader_config["stateScope"] = "live"
-                trader_config["sessionId"] = f"live:{agent.id}"
-                cfg["traderConfig"] = trader_config
-
-            state_store = None
-            event_store = None
-            if decision_mode == "trader":
-                isolated_sessions = async_sessionmaker(
-                    session.bind, expire_on_commit=False, autoflush=False
-                )
-                state_store = SqlTraderStateStore(isolated_sessions, agent.id)
-                event_store = SqlTraderEventStore(isolated_sessions)
-            
-            decision_agent = TradingDecisionAgent(
-                agent_id=agent.id,
-                agent_name=f"Manual-{agent.name}",
-                llm=llm,
-                strategy_config=cfg,
-                state_store=state_store,
-                event_store=event_store,
-            )
-            
-            decision_call = decision_agent.make_decision(
-                snapshot=market_snapshot,
-                account=live_account,
-                risk_manager=None,
-                analysis_context=analysis_context,
-                decision_mode=decision_mode,
-            )
-            if decision_mode == "trader":
-                trader_config = cfg.get("traderConfig") or {}
-                try:
-                    timeout_seconds = min(
-                        300, max(5, int(trader_config.get("turnTimeoutSeconds") or 60))
-                    )
-                except (TypeError, ValueError):
-                    timeout_seconds = 60
-                decision = await asyncio.wait_for(decision_call, timeout=timeout_seconds)
-            else:
-                decision = await decision_call
-            
-            success, error, order_result = await executor.execute_decision(
-                session=session,
-                decision=decision,
-                account_snapshot=account_snapshot,
-            )
-            
-            if success:
-                return True, f"决策执行成功: {decision.get('action')}", decision
-            else:
-                return False, f"决策执行失败: {error}", decision
+        from app.v1.services.live_trading_scheduler import get_agent_execution_lock
+        lock = get_agent_execution_lock(agent_id)
+        async with lock:
+            try:
+                from app.v1.services.live_trading_executor import create_live_executor
+                from app.v1.schemas.trading_agent_schema import expand_strategy_config
+                from agent_applications.service_agents.trading_decision_agent import TradingDecisionAgent
+                from app.v1.services.managed_llm_service import build_decision_llm
+                from decision.rule_context_builder import build_rule_decision_context
+                from decision.types import resolve_decision_mode
+                from trader.event_store import SqlTraderEventStore
+                from trader.state_store import SqlTraderStateStore
                 
-        except Exception as e:
-            logger.error(f"手动触发决策失败: {e}")
-            return False, str(e), None
+                raw_cfg = agent.strategy_config or {}
+                interval = str(
+                    raw_cfg.get("technicalAnalysisTimeframe")
+                    or raw_cfg.get("interval")
+                    or "15m"
+                ).strip().lower()
+                cfg = expand_strategy_config(raw_cfg, interval=interval)
+                agent.strategy_config = cfg
+
+                executor = await create_live_executor(session, agent)
+                symbols = cfg.get("symbols", [])
+                decision_mode = resolve_decision_mode(cfg)
+                
+                account_snapshot = await executor.get_account_snapshot(
+                    symbols,
+                    session=session,
+                    fetch_klines=True,
+                    maintain_orders=True,
+                )
+                await session.commit()
+                live_account = executor.build_live_account(account_snapshot)
+                market_snapshot = executor.build_market_snapshot(account_snapshot)
+                
+                if decision_mode == "rule":
+                    analysis_context = build_rule_decision_context(
+                        market_snapshot,
+                        cfg,
+                        symbols,
+                    )
+                else:
+                    analysis_context = await build_trading_analysis_context(
+                        session=session,
+                        user_id=user_id,
+                        strategy_config=cfg,
+                        symbols=symbols,
+                        as_of=datetime.now(timezone.utc),
+                        market_snapshot=market_snapshot,
+                    )
+                    analysis_context["open_orders"] = list(
+                        account_snapshot.pending_orders or []
+                    )
+                
+                llm = None
+                managed_model_id = None
+                managed_model_name = None
+                if decision_mode == "trader":
+                    llm, managed_model_id, managed_model_name = await build_decision_llm(
+                        session,
+                        cfg,
+                        agent_llm_model_id=agent.llm_model_id,
+                    )
+                    if managed_model_id is not None:
+                        cfg = dict(cfg)
+                        cfg["_managedDecisionLlmModelId"] = managed_model_id
+                        cfg["_managedDecisionLlmModelName"] = managed_model_name
+
+                    cfg = dict(cfg)
+                    trader_config = dict(cfg.get("traderConfig") or {})
+                    trader_config["stateScope"] = "live"
+                    trader_config["sessionId"] = f"live:{agent.id}"
+                    cfg["traderConfig"] = trader_config
+
+                state_store = None
+                event_store = None
+                if decision_mode == "trader":
+                    isolated_sessions = async_sessionmaker(
+                        session.bind, expire_on_commit=False, autoflush=False
+                    )
+                    state_store = SqlTraderStateStore(isolated_sessions, agent.id)
+                    event_store = SqlTraderEventStore(isolated_sessions)
+                
+                decision_agent = TradingDecisionAgent(
+                    agent_id=agent.id,
+                    agent_name=f"Manual-{agent.name}",
+                    llm=llm,
+                    strategy_config=cfg,
+                    state_store=state_store,
+                    event_store=event_store,
+                )
+                
+                decision_call = decision_agent.make_decision(
+                    snapshot=market_snapshot,
+                    account=live_account,
+                    risk_manager=None,
+                    analysis_context=analysis_context,
+                    decision_mode=decision_mode,
+                )
+                if decision_mode == "trader":
+                    trader_config = cfg.get("traderConfig") or {}
+                    try:
+                        timeout_seconds = min(
+                            300, max(5, int(trader_config.get("turnTimeoutSeconds") or 60))
+                        )
+                    except (TypeError, ValueError):
+                        timeout_seconds = 60
+                    decision = await asyncio.wait_for(decision_call, timeout=timeout_seconds)
+                else:
+                    decision = await decision_call
+                
+                success, error, _ = await executor.execute_decision(
+                    session=session,
+                    decision=decision,
+                    account_snapshot=account_snapshot,
+                )
+                
+                if success:
+                    return True, f"决策执行成功: {decision.get('action')}", decision
+                return False, f"决策执行失败: {error}", decision
+                    
+            except Exception as e:
+                logger.error(f"手动触发决策失败: {e}")
+                return False, str(e), None
+
+    async def get_exchange_info_map(
+        self,
+        session: AsyncSession,
+        exchange_ids: List[Optional[str]],
+    ) -> Dict[str, Dict[str, Any]]:
+        """批量查询交易所账号展示信息（名称、交易所、实盘/模拟盘环境、脱敏 Key）。"""
+        ids = [eid for eid in {x for x in exchange_ids if x}]
+        if not ids:
+            return {}
+        from models.inner_models.exchange_account_model import ExchangeAccountModel
+
+        result = await session.execute(
+            select(ExchangeAccountModel).where(ExchangeAccountModel.id.in_(ids))
+        )
+        accounts = result.scalars().all()
+        info_map: Dict[str, Dict[str, Any]] = {}
+        for acc in accounts:
+            is_sandbox = bool(getattr(acc, "is_sandbox", False))
+            exchange_val = acc.exchange.value if acc.exchange else None
+            default_name = f"{exchange_val.upper()} 账户" if exchange_val else "交易所账户"
+            info_map[str(acc.id)] = {
+                "exchange": exchange_val,
+                "remark": (acc.remark or "").strip() or default_name,
+                "isSandbox": is_sandbox,
+                "environment": "sandbox" if is_sandbox else "live",
+                "apiKeyMasked": acc.get_api_key_masked(),
+                "readOnly": bool(acc.read_only),
+            }
+        return info_map
 
     def model_to_response(
         self, 
@@ -616,10 +762,16 @@ class TradingAgentService:
             "name": agent.name,
             "exchangeId": agent.exchange_account_id,
             "exchange": exchange_info.get('exchange') if exchange_info else None,
+            "exchangeAccountName": exchange_info.get('remark') if exchange_info else None,
+            "exchangeIsSandbox": exchange_info.get('isSandbox') if exchange_info else None,
+            "exchangeEnvironment": exchange_info.get('environment') if exchange_info else None,
+            "exchangeApiKeyMasked": exchange_info.get('apiKeyMasked') if exchange_info else None,
+            "exchangeReadOnly": exchange_info.get('readOnly') if exchange_info else None,
             "llmModelId": agent.llm_model_id,
             "llmModelName": llm_model_info.get('name') if llm_model_info else None,
             "status": agent.status.value,
             "remark": agent.remark,
+            "isPinned": bool(getattr(agent, "is_pinned", False)),
             "lastRunAt": agent.last_run_at.isoformat() if agent.last_run_at else None,
             "createdAt": agent.created_at.isoformat(),
             "updatedAt": agent.updated_at.isoformat() if agent.updated_at else None,
@@ -643,11 +795,18 @@ class TradingAgentService:
         }
     
     def profit_record_to_response(self, record: AgentProfitRecordModel) -> dict:
-        """将收益记录模型转换为响应格式"""
+        """将收益记录模型转换为响应格式（含开启 Agent 后的累计盈亏与累计收益率）"""
+        cum_rate: Optional[str] = None
+        if record.cumulative is not None and record.equity is not None:
+            base_eq = record.equity - record.cumulative
+            if base_eq > 0:
+                cum_rate = f"{(record.cumulative / base_eq * 100):.4f}"
         return {
             "time": record.record_time.isoformat(),
             "value": str(record.value),
-            "cumulative": str(record.cumulative) if record.cumulative else None,
+            "cumulative": str(record.cumulative) if record.cumulative is not None else None,
+            "cumulativeRate": cum_rate,
+            "equity": str(record.equity) if record.equity is not None else None,
             "unrealizedPnl": str(record.unrealized_pnl) if record.unrealized_pnl is not None else None,
             "unrealizedPnlRate": str(record.unrealized_pnl_rate) if record.unrealized_pnl_rate is not None else None,
         }

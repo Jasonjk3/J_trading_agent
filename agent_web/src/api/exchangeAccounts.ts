@@ -15,6 +15,10 @@ export interface ExchangeAccountListItem {
   lastVerifiedAt?: string
   enabled: boolean
   readOnly?: boolean
+  /** 是否为交易所模拟盘环境（true=模拟盘，false=实盘） */
+  isSandbox?: boolean
+  /** 环境标识：sandbox / live */
+  environment?: 'sandbox' | 'live'
   /** 脱敏后的 API Key，如 ****xxxx */
   apiKeyMasked?: string
   /** 是否需要 Passphrase（如 OKX） */
@@ -44,6 +48,7 @@ export interface CreateExchangeAccountDto {
   passphrase?: string
   remark?: string
   readOnly?: boolean
+  isSandbox?: boolean
   enabled?: boolean
 }
 
@@ -53,6 +58,7 @@ export interface UpdateExchangeAccountDto {
   passphrase?: string
   remark?: string
   readOnly?: boolean
+  isSandbox?: boolean
   enabled?: boolean
 }
 

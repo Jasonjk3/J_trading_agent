@@ -10,6 +10,7 @@
       </div>
       <div class="controls">
         <div class="intervals" aria-label="K线周期"><button v-for="item in intervals" :key="item.value" :class="{ active: interval === item.value }" :aria-pressed="interval === item.value" @click="interval = item.value">{{ item.label }}</button></div>
+        <el-button v-if="position" size="small" type="primary" plain @click="emit('analyze', position)">深度分析</el-button>
         <el-button :icon="Refresh" :loading="loading" aria-label="刷新K线" @click="fetchData" />
         <el-button :icon="FullScreen" :aria-label="expanded ? '退出图表全屏' : '放大图表'" @click="expanded = !expanded; collapsed = false" />
         <el-button :icon="collapsed ? ArrowDown : ArrowUp" :aria-label="collapsed ? '展开图表' : '收起图表'" @click="collapsed = !collapsed" />
@@ -31,7 +32,7 @@ import { chartTheme } from '@/styles/chartTheme'
 import { marketApi, type KlineItem, type MarketInterval } from '@/api/market'
 import type { PositionListItem } from '@/api/positions'
 const props = defineProps<{ positions: PositionListItem[]; selectedId: string }>()
-const emit = defineEmits<{ select: [id: string] }>()
+const emit = defineEmits<{ select: [id: string]; analyze: [row: PositionListItem] }>()
 const position = computed(() => props.positions.find(row => row.id === props.selectedId))
 const interval = ref<MarketInterval>('1h')
 const intervals: { value: MarketInterval; label: string }[] = [{ value: '15m', label: '15分' }, { value: '1h', label: '1小时' }, { value: '4h', label: '4小时' }, { value: '1d', label: '日线' }]

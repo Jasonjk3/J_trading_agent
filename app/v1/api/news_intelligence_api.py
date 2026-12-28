@@ -16,6 +16,7 @@ from models.inner_models.user_model import UserModel
 from models.inner_models.news_intelligence_model import NewsIntelligenceAgentStatus
 from app.v1.services.news_intelligence_service import NewsIntelligenceService
 from app.v1.schemas.news_intelligence_schema import (
+    BatchDeleteNewsItemsRequest,
     CreateNewsIntelligenceAgentRequest,
     UpdateNewsIntelligenceAgentRequest,
 )
@@ -35,9 +36,29 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
         return None
     s = str(value).strip().replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(s)
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+        return dt
     except ValueError:
         return None
+
+
+@router.get("/market-pulse", summary="实时市场情报脉搏（恐慌贪婪指数 + 高危宏观日历 + 免 Key 数据源状态）")
+async def get_market_intelligence_pulse(
+    force_refresh: bool = Query(False, alias="forceRefresh", description="是否穿透缓存强制刷新"),
+    current_user: UserModel = Depends(get_current_user),
+):
+    try:
+        from trader.playbook.live_news_fetcher import fetch_market_intelligence_pulse
+
+        data = await fetch_market_intelligence_pulse(force_refresh=force_refresh)
+        return ApiResponse.success_response(msg="获取成功", data=data)
+    except Exception as e:
+        return ApiResponse.failed_response(
+            msg=f"获取市场脉搏失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value,
+        )
 
 
 @router.get("", summary="消息面采集任务列表")
@@ -77,6 +98,7 @@ async def create_news_intelligence_agent(
             remark=request.remark,
             custom_keywords=request.customKeywords,
             symbol_codes=request.symbolCodes,
+            collection_mode=request.collectionMode,
             run_on_create=request.runOnCreate,
         )
         await session.commit()
@@ -126,6 +148,7 @@ async def update_news_intelligence_agent(
             sectors=request.sectors,
             custom_keywords=request.customKeywords,
             symbol_codes=request.symbolCodes,
+            collection_mode=request.collectionMode,
             llm_model_id=request.llmModelId,
             interval_minutes=request.intervalMinutes,
             max_items_per_batch=request.maxItemsPerBatch,
@@ -242,6 +265,9 @@ async def list_news_timeline_items(
     keyword: Optional[str] = Query(None),
     time_from: Optional[str] = Query(None, alias="from"),
     time_to: Optional[str] = Query(None, alias="to"),
+    sentiment: Optional[str] = Query(None, description="情绪过滤: bullish|bearish|neutral"),
+    min_importance: Optional[int] = Query(None, ge=1, le=3, alias="minImportance", description="最低重要度星级 1-3"),
+    event_type: Optional[str] = Query(None, alias="eventType", description="类型过滤: news|macro_calendar"),
     session: AsyncSession = Depends(get_db_session),
     current_user: UserModel = Depends(get_current_user),
     service: NewsIntelligenceService = Depends(get_service),
@@ -264,6 +290,9 @@ async def list_news_timeline_items(
             keyword=keyword,
             time_from=tf,
             time_to=tt,
+            sentiment=sentiment,
+            min_importance=min_importance,
+            event_type=event_type,
         )
         return ApiResponse.success_response(
             msg="获取成功",
@@ -272,5 +301,59 @@ async def list_news_timeline_items(
     except Exception as e:
         return ApiResponse.failed_response(
             msg=f"获取失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value,
+        )
+
+
+@router.post("/{agent_id}/items/batch-delete", summary="批量删除时间轴资讯")
+async def batch_delete_news_timeline_items(
+    agent_id: str,
+    request: BatchDeleteNewsItemsRequest,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: UserModel = Depends(get_current_user),
+    service: NewsIntelligenceService = Depends(get_service),
+):
+    try:
+        ok, msg, deleted = await service.batch_delete_timeline_items(
+            session, agent_id, request.itemIds, current_user.id
+        )
+        if not ok:
+            return ApiResponse.failed_response(
+                msg=msg,
+                code=ResponseCode.NOT_FOUND.value if msg == "任务不存在" else ResponseCode.FAILED.value,
+            )
+        await session.commit()
+        return ApiResponse.success_response(msg=msg, data={"deleted": deleted})
+    except Exception as e:
+        await session.rollback()
+        return ApiResponse.failed_response(
+            msg=f"删除失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value,
+        )
+
+
+@router.delete("/{agent_id}/items/{item_id}", summary="删除单条时间轴资讯")
+async def delete_news_timeline_item(
+    agent_id: str,
+    item_id: str,
+    session: AsyncSession = Depends(get_db_session),
+    current_user: UserModel = Depends(get_current_user),
+    service: NewsIntelligenceService = Depends(get_service),
+):
+    try:
+        ok, msg = await service.delete_timeline_item(
+            session, agent_id, item_id, current_user.id
+        )
+        if not ok:
+            return ApiResponse.failed_response(
+                msg=msg,
+                code=ResponseCode.NOT_FOUND.value,
+            )
+        await session.commit()
+        return ApiResponse.success_response(msg="删除成功")
+    except Exception as e:
+        await session.rollback()
+        return ApiResponse.failed_response(
+            msg=f"删除失败: {str(e)}",
             code=ResponseCode.SYSTEM_ERROR.value,
         )

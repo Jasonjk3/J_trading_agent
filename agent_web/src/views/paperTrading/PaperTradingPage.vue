@@ -238,11 +238,11 @@
         <button :class="{ active: tradeSide === 'sell' }" @click="tradeSide = 'sell'">卖出</button>
       </div>
       <label class="field-label">交易标的</label>
-      <el-select v-model="tradeSymbol" size="large" style="width: 100%">
+      <el-select v-model="tradeSymbol" filterable size="large" placeholder="搜索币种或美股，如 BTC / AAPL" style="width: 100%">
         <el-option
           v-for="symbol in tradeSymbols"
           :key="symbol.symbol"
-          :label="`${symbol.baseAsset} / ${symbol.quoteAsset}`"
+          :label="symbol.assetClass === 'us_stock' ? `${symbol.baseAsset} / ${symbol.quoteAsset} · ${symbol.name || ''} (美股永续)` : `${symbol.baseAsset} / ${symbol.quoteAsset}`"
           :value="`${symbol.baseAsset}/${symbol.quoteAsset}`"
         />
       </el-select>

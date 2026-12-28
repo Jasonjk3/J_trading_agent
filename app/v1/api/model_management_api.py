@@ -131,7 +131,7 @@ async def update_api_config(
     """更新API配置"""
     try:
         from app.v1.schemas.model_compare_schema import ApiConfigUpdate as MCApiConfigUpdate
-        mc_data = MCApiConfigUpdate(**data.model_dump())
+        mc_data = MCApiConfigUpdate(**data.model_dump(exclude_unset=True))
         
         service = get_model_compare_service()
         config = await service.update_api_config(session, config_id, mc_data)
@@ -201,6 +201,69 @@ async def set_default_api_config(
         logger.error(f"设置默认API配置失败: {e}", exc_info=True)
         return ApiResponse.failed_response(
             msg=f"设置失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value
+        )
+
+
+@router.get("/api-configs/{config_id}/remote-models", summary="拉取远端 API 可用模型列表")
+async def fetch_remote_models(
+    config_id: int,
+    session: AsyncSession = Depends(get_db_session)
+):
+    """调用 OpenAI 兼容 /v1/models 端点，拉取该 API 配置下可用的模型 ID 列表。"""
+    import httpx
+    from app.v1.crud.model_management_crud import get_api_config_by_id
+    from core.llm.openai_compatible_url import normalize_models_url
+
+    try:
+        cfg = await get_api_config_by_id(session, config_id)
+        if not cfg:
+            return ApiResponse.failed_response(
+                msg="API 配置不存在",
+                code=ResponseCode.NOT_FOUND.value
+            )
+        api_key = (cfg.api_key or "").strip()
+        if not api_key or api_key == "***":
+            return ApiResponse.failed_response(
+                msg="API 配置缺少有效的 API Key",
+                code=ResponseCode.PARAM_ERROR.value
+            )
+        base_url = (cfg.api_url or "").strip()
+        if not base_url:
+            if (cfg.api_type or "").lower() == "deepseek":
+                base_url = "https://api.deepseek.com/v1"
+            else:
+                base_url = "https://api.openai.com/v1"
+        models_url = normalize_models_url(base_url)
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            **(cfg.extra_headers or {}),
+        }
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.get(models_url, headers=headers)
+        if resp.status_code != 200:
+            return ApiResponse.failed_response(
+                msg=f"拉取远端模型失败（HTTP {resp.status_code}）: {resp.text[:200]}",
+                code=ResponseCode.SYSTEM_ERROR.value
+            )
+        payload = resp.json()
+        raw_list = payload.get("data") if isinstance(payload, dict) else payload
+        model_ids = []
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if isinstance(item, dict) and item.get("id"):
+                    model_ids.append(str(item["id"]))
+                elif isinstance(item, str) and item.strip():
+                    model_ids.append(item.strip())
+        model_ids = sorted(set(model_ids))
+        return ApiResponse.success_response(
+            msg=f"拉取成功，共 {len(model_ids)} 个模型",
+            data={"items": model_ids, "total": len(model_ids), "endpoint": models_url}
+        )
+    except Exception as e:
+        logger.error(f"拉取远端模型列表失败: {e}", exc_info=True)
+        return ApiResponse.failed_response(
+            msg=f"拉取远端模型列表失败: {str(e)}",
             code=ResponseCode.SYSTEM_ERROR.value
         )
 
@@ -302,7 +365,7 @@ async def update_managed_model(
     """更新管理的模型"""
     try:
         from app.v1.schemas.model_compare_schema import ModelManageUpdate
-        mc_data = ModelManageUpdate(**data.model_dump())
+        mc_data = ModelManageUpdate(**data.model_dump(exclude_unset=True))
         
         service = get_model_compare_service()
         model = await service.update_managed_model(session, model_id, mc_data)
@@ -346,6 +409,36 @@ async def delete_managed_model(
         logger.error(f"删除管理的模型失败: {e}", exc_info=True)
         return ApiResponse.failed_response(
             msg=f"删除失败: {str(e)}",
+            code=ResponseCode.SYSTEM_ERROR.value
+        )
+
+
+@router.post("/models/{model_id}/set-default", summary="设置默认模型")
+async def set_default_model(
+    model_id: int,
+    user_id: Optional[str] = Query(None, description="用户ID"),
+    session: AsyncSession = Depends(get_db_session)
+):
+    """设置默认模型。
+
+    未显式绑定模型的 Agent（协调 / 飞书 / 智能助手等）启动时使用该模型；
+    全局只保留一个默认模型。
+    """
+    try:
+        service = get_model_compare_service()
+        result = await service.set_default_model(session, model_id, user_id)
+
+        if not result:
+            return ApiResponse.failed_response(
+                msg="模型不存在",
+                code=ResponseCode.NOT_FOUND.value
+            )
+
+        return ApiResponse.success_response(msg="已设为默认模型（重启后端后对启动期 Agent 生效）")
+    except Exception as e:
+        logger.error(f"设置默认模型失败: {e}", exc_info=True)
+        return ApiResponse.failed_response(
+            msg=f"设置失败: {str(e)}",
             code=ResponseCode.SYSTEM_ERROR.value
         )
 

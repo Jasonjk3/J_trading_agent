@@ -72,6 +72,21 @@
               <span class="detail-label">Agent 决策</span>
               <span class="detail-value">{{ getAgentDecisionModeText(selectedAgent.strategyConfig) }}</span>
             </div>
+            <div v-if="selectedAgent.strategyConfig?.traderConfig?.usePlaybook !== false && getAgentDecisionModeText(selectedAgent.strategyConfig).includes('AI')" class="detail-item">
+              <span class="detail-label">CIO 执行风格</span>
+              <span class="detail-value">
+                {{ selectedAgent.strategyConfig?.traderConfig?.postConfirmOrderStyle === 'maker_pullback' ? '确认后 Maker 回抽限价' : '确认后市价执行' }}
+              </span>
+            </div>
+            <div v-if="selectedAgent.strategyConfig?.initialCapital" class="detail-item">
+              <span class="detail-label">Agent 配置本金</span>
+              <span class="detail-value">
+                {{ selectedAgent.strategyConfig.initialCapital }} USDT
+                <template v-if="selectedAgent.strategyConfig?.targetProfit?.value">
+                  （目标 +{{ selectedAgent.strategyConfig.targetProfit.value }}{{ selectedAgent.strategyConfig.targetProfit.type === 'fixed' ? 'U' : '%' }}）
+                </template>
+              </span>
+            </div>
             <div class="detail-item">
               <span class="detail-label">策略参数</span>
               <span class="detail-value">{{ getRangeRuleText(selectedAgent.strategyConfig) }}</span>
@@ -127,9 +142,9 @@
             <div class="input-suffix">
               <el-input-number
                 v-model="form.initialCapital"
-                :min="100"
+                :min="10"
                 :max="10000000"
-                :step="1000"
+                :step="100"
                 :precision="2"
                 controls-position="right"
               />
@@ -137,21 +152,6 @@
             </div>
           </el-form-item>
         </div>
-
-        <el-form-item label="K 线周期" prop="interval">
-          <div class="interval-group">
-            <button
-              v-for="opt in intervalOptions"
-              :key="opt.value"
-              type="button"
-              class="interval-btn"
-              :class="{ 'interval-btn--active': form.interval === opt.value }"
-              @click="form.interval = opt.value"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-        </el-form-item>
       </div>
 
       <!-- 决策模式 -->
@@ -278,14 +278,12 @@ import { ref, reactive, watch, onMounted, computed } from 'vue'
 import type { FormInstance, FormRules } from 'element-plus'
 import { Monitor, WarningFilled } from '@element-plus/icons-vue'
 import { agentsApi, type AgentListItem, type ExchangeCode, type TradingStyle, type StrategyConfig } from '@/api/agents'
-import type { KlineInterval } from '@/api/backtest'
 import { decisionModeLabel, resolveDecisionMode, type DecisionMode } from '@/constants/ruleDecision'
 
 interface BacktestFormData {
   agentId: string
   name: string
   timeRange: [string, string] | null
-  interval: KlineInterval
   initialCapital: number
   makerFee: number
   takerFee: number
@@ -306,21 +304,13 @@ const formRef = ref<FormInstance>()
 const agentList = ref<AgentListItem[]>([])
 const loading = ref(false)
 
-const intervalOptions = [
-  { value: '1m', label: '1m' },
-  { value: '5m', label: '5m' },
-  { value: '15m', label: '15m' },
-  { value: '1h', label: '1h' },
-] as const
-
 const defaultForm: BacktestFormData = {
   agentId: '',
   name: '',
   timeRange: null,
-  interval: '15m',
   initialCapital: 10000,
-  makerFee: 0.1,
-  takerFee: 0.1,
+  makerFee: 0.02,
+  takerFee: 0.05,
   slippage: 0.05,
   decisionMode: 'trader',
   llmCacheMode: 'fresh',
@@ -374,7 +364,6 @@ const rules: FormRules = {
     { min: 2, max: 50, message: '名称长度在 2 到 50 个字符', trigger: 'blur' }
   ],
   timeRange: [{ required: true, message: '请选择回测时间范围', trigger: 'change' }],
-  interval: [{ required: true, message: '请选择K线周期', trigger: 'change' }],
   initialCapital: [{ required: true, message: '请输入初始资金', trigger: 'blur' }],
 }
 
@@ -397,6 +386,10 @@ function handleAgentChange(agentId: string) {
   if (agent && !form.name) form.name = `${agent.name} 回测`
   if (agent?.strategyConfig) {
     form.decisionMode = resolveDecisionMode(agent.strategyConfig)
+    const agentCap = Number(agent.strategyConfig.initialCapital)
+    if (Number.isFinite(agentCap) && agentCap >= 10) {
+      form.initialCapital = agentCap
+    }
   }
 }
 

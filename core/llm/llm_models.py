@@ -37,9 +37,11 @@ class LLMModels:
     O3_MINI = "o3-mini"
     
     # ==================== 默认模型 ====================
-    DEFAULT = GPT_4O  # 默认使用 GPT-4O
+    # 这里不再提供「默认模型」常量：运行时使用的模型统一来自数据库
+    # 「模型管理」（model_compare_model.is_default），代码中不存在本地兜底模型。
     
     # ==================== API Key 环境变量 ====================
+    # 仅用于少量调试/直连场景；正式运行时密钥来自「模型管理」的 API 配置（数据库）
     DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
     OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
     

@@ -114,7 +114,8 @@ async def create_exchange_account(
             passphrase=request.passphrase,
             remark=request.remark,
             read_only=request.readOnly or False,
-            enabled=request.enabled if request.enabled is not None else True
+            enabled=request.enabled if request.enabled is not None else True,
+            is_sandbox=bool(request.isSandbox) if request.isSandbox is not None else False,
         )
         
         await session.commit()
@@ -153,7 +154,8 @@ async def update_exchange_account(
             passphrase=request.passphrase,
             remark=request.remark,
             read_only=request.readOnly,
-            enabled=request.enabled
+            enabled=request.enabled,
+            is_sandbox=request.isSandbox,
         )
         
         if not account:
@@ -163,6 +165,16 @@ async def update_exchange_account(
             )
         
         await session.commit()
+
+        # 若有运行中的 Agent 绑定了该交易所账户，立即热重载其执行器（刷新实盘/模拟盘环境与密钥）
+        try:
+            from app.v1.services.live_trading_scheduler import get_live_trading_scheduler
+
+            scheduler = get_live_trading_scheduler()
+            if scheduler is not None:
+                await scheduler.reload_agents_for_exchange_account(account_id)
+        except Exception as reload_err:
+            logger.warning(f"热重载绑定交易所账户 {account_id} 的 Agent 失败: {reload_err}")
         
         return ApiResponse.success_response(
             msg="更新成功",

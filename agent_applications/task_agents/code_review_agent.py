@@ -35,11 +35,10 @@ class CodeReviewAgent(TaskAgentMixin, TaskBaseAgent):
     DEFAULT_CAPABILITIES = ["code_review", "static_analysis", "bug_detection"]
     
     # ==================== LLM 配置 ====================
+    # 模型不写死：由 DEFAULT_LLM_MODEL 或可用 key 在运行时解析（见 BaseAgent._get_llm_config）
     LLM_CONFIG = {
-        "model_name": LLMModels.GPT_4O,
         "temperature": 0.2,
         "max_completion_tokens": 8192,
-        "api_key_env": LLMModels.OPENAI_API_KEY_ENV
     }
     
     # ==================== 系统 Prompt ====================

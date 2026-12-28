@@ -62,14 +62,34 @@ class AppFactory:
         # 仍是旧引擎，导致连接泄漏，且消息面等后台任务与请求侧可能不一致。
         from app.public.init_services import init_services, cleanup_services
         from core.infrastructure.database.schema_compatibility import (
+            ensure_deep_research_schema,
             ensure_message_push_schema,
             ensure_data_monitor_schema,
+            ensure_model_default_schema,
+            ensure_position_analysis_schema,
             ensure_runtime_schema_compatibility,
+            ensure_trade_trajectory_schema,
+            ensure_trader_live_runtime_schema,
+            ensure_trader_playbook_schema,
+            ensure_exchange_account_sandbox_schema,
+            ensure_opportunity_and_watchlist_schema,
+            ensure_news_intelligence_schema,
+            ensure_trading_agent_pin_schema,
         )
 
         await ensure_runtime_schema_compatibility(self.db.engine)
         await ensure_message_push_schema(self.db.engine)
         await ensure_data_monitor_schema(self.db.engine)
+        await ensure_model_default_schema(self.db.engine)
+        await ensure_trade_trajectory_schema(self.db.engine)
+        await ensure_deep_research_schema(self.db.engine)
+        await ensure_position_analysis_schema(self.db.engine)
+        await ensure_trader_live_runtime_schema(self.db.engine)
+        await ensure_trader_playbook_schema(self.db.engine)
+        await ensure_exchange_account_sandbox_schema(self.db.engine)
+        await ensure_opportunity_and_watchlist_schema(self.db.engine)
+        await ensure_news_intelligence_schema(self.db.engine)
+        await ensure_trading_agent_pin_schema(self.db.engine)
         await init_services(app)
         yield
         await cleanup_services(app)

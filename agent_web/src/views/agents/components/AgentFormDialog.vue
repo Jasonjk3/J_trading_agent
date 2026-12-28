@@ -2,7 +2,7 @@
   <el-dialog
     v-model="visible"
     :title="isEdit ? '编辑 Agent' : '添加 Agent'"
-    width="680px"
+    width="760px"
     :close-on-click-modal="false"
     class="agent-form-dialog"
     @closed="handleClosed"

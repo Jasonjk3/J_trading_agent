@@ -28,6 +28,7 @@ def get_position_service() -> PositionService:
 @router.get("", summary="获取持仓列表")
 async def get_position_list(
     exchange: Optional[str] = Query(None, description="交易所标识，如 okx"),
+    accountId: Optional[str] = Query(None, description="交易所账户ID"),
     symbol: Optional[str] = Query(None, description="交易对，如 BTC-USDT-SWAP"),
     side: Optional[str] = Query(None, description="持仓方向：long/short"),
     page: int = Query(1, ge=1, description="页码"),
@@ -40,7 +41,7 @@ async def get_position_list(
     获取当前用户的持仓列表
     
     - 自动从用户绑定的已验证且启用的交易所账户获取持仓
-    - 支持按交易所、交易对、持仓方向筛选
+    - 支持按交易所、账户、交易对、持仓方向筛选
     - 返回汇总信息（总持仓价值、总未实现盈亏）
     """
     try:
@@ -54,6 +55,7 @@ async def get_position_list(
             session=session,
             user_id=current_user.id,
             exchange=exchange,
+            account_id=accountId,
             symbol=symbol,
             side=side,
             page=page,
@@ -79,6 +81,7 @@ async def get_position_list(
 @router.get("/history", summary="获取历史持仓列表")
 async def get_position_history(
     exchange: Optional[str] = Query(None, description="交易所标识，如 okx"),
+    accountId: Optional[str] = Query(None, description="交易所账户ID"),
     symbol: Optional[str] = Query(None, description="交易对，如 BTC-USDT-SWAP"),
     side: Optional[str] = Query(None, description="持仓方向：long/short"),
     page: int = Query(1, ge=1, description="页码"),
@@ -91,7 +94,7 @@ async def get_position_history(
     获取当前用户的历史持仓列表（已平仓）
     
     - 自动从用户绑定的已验证且启用的交易所账户获取历史持仓
-    - 支持按交易所、交易对、持仓方向筛选
+    - 支持按交易所、账户、交易对、持仓方向筛选
     - 返回汇总信息（总已实现盈亏）
     """
     try:
@@ -105,6 +108,7 @@ async def get_position_history(
             session=session,
             user_id=current_user.id,
             exchange=exchange,
+            account_id=accountId,
             symbol=symbol,
             side=side,
             page=page,

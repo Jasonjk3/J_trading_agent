@@ -105,6 +105,9 @@ async def create_api_config(
     return config
 
 
+_NULLABLE_API_CONFIG_FIELDS = {"api_url", "extra_headers", "extra_params", "description"}
+
+
 async def update_api_config(
     session: AsyncSession,
     config_id: int,
@@ -116,7 +119,7 @@ async def update_api_config(
         return None
     
     for key, value in data.items():
-        if value is not None:
+        if value is not None or key in _NULLABLE_API_CONFIG_FIELDS:
             setattr(config, key, value)
     
     await session.flush()
@@ -242,6 +245,19 @@ async def create_model(
     return model
 
 
+_NULLABLE_MODEL_FIELDS = {
+    "description",
+    "max_tokens",
+    "max_output_tokens",
+    "thinking_budget_tokens",
+    "timeout_seconds",
+    "api_config_id",
+    "custom_params",
+    "supported_tools",
+    "tags",
+}
+
+
 async def update_model(
     session: AsyncSession,
     id: int,
@@ -253,12 +269,27 @@ async def update_model(
         return None
     
     for key, value in data.items():
-        if value is not None:
+        if value is not None or key in _NULLABLE_MODEL_FIELDS:
             setattr(model, key, value)
     
     await session.flush()
     await session.refresh(model)
     return model
+
+
+async def sync_models_provider_by_api_config(
+    session: AsyncSession,
+    api_config_id: int,
+    provider: str
+) -> int:
+    """将绑定到指定 API 配置的模型供应商同步为该配置的供应商名称"""
+    stmt = (
+        update(ModelCompareModel)
+        .where(ModelCompareModel.api_config_id == api_config_id)
+        .values(provider=provider)
+    )
+    result = await session.execute(stmt)
+    return result.rowcount or 0
 
 
 async def delete_model(

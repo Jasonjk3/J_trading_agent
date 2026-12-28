@@ -81,8 +81,36 @@ class ModelCompareModel(Base):
     max_output_tokens = Column(Integer, nullable=True, comment="单次请求最大输出 Token 数")
     supports_streaming = Column(TINYINT, nullable=False, default=1, comment="是否支持流式输出")
     supports_thinking = Column(TINYINT, nullable=False, default=0, comment="是否支持思考模式")
+    thinking_effort = Column(
+        String(16),
+        nullable=False,
+        default="auto",
+        comment="默认思考程度: auto / off / minimal / low / medium / high / xhigh",
+    )
+    thinking_budget_tokens = Column(
+        Integer,
+        nullable=True,
+        comment="思考 Token 预算（可选，供 Qwen/Claude/Gemini 等按预算控思考的模型使用）",
+    )
+    thinking_protocol = Column(
+        String(24),
+        nullable=False,
+        default="auto",
+        comment="思考参数协议: auto / openai_effort / deepseek_thinking / dashscope_thinking / anthropic_thinking",
+    )
+    supports_temperature = Column(
+        TINYINT,
+        nullable=False,
+        default=1,
+        comment="是否允许传递 temperature（部分思考/推理模型不支持自定义温度）",
+    )
+    timeout_seconds = Column(
+        Integer,
+        nullable=True,
+        comment="单次请求超时时间（秒，留空使用系统默认）",
+    )
     use_max_completion_tokens = Column(TINYINT, nullable=False, default=0, 
-                                       comment="是否使用 max_completion_tokens（o1/o3 等模型需要）")
+                                       comment="是否使用 max_completion_tokens（o1/o3/o4/gpt-5 等模型需要）")
     input_price_per_1m = Column(DECIMAL(10, 6), nullable=False, default=Decimal("0.000000"), 
                                 comment="输入价格（$/1M tokens）")
     output_price_per_1m = Column(DECIMAL(10, 6), nullable=False, default=Decimal("0.000000"), 
@@ -90,6 +118,7 @@ class ModelCompareModel(Base):
     api_config_id = Column(Integer, ForeignKey("model_compare_api_config.id", ondelete="SET NULL"),
                           nullable=True, index=True, comment="关联的 API 配置ID")
     custom_params = Column(JSON, nullable=True, comment="模型特定参数（JSON格式）")
+    supported_tools = Column(JSON, nullable=True, comment="支持的工具能力列表（JSON数组，如 ['web_search', 'read_url', 'function_calling', 'vision', 'json_mode']）")
     tags = Column(JSON, nullable=True, comment="标签列表（JSON数组，如 ['对话', '视频', '视觉']）")
     status = Column(String(16), nullable=False, default="unknown", index=True, 
                    comment="可用状态: available / unavailable / unknown")
@@ -98,6 +127,8 @@ class ModelCompareModel(Base):
     last_test_error = Column(Text, nullable=True, comment="最后测试错误信息")
     is_active = Column(TINYINT, nullable=False, default=1, index=True, comment="是否启用")
     sort_order = Column(Integer, nullable=False, default=0, comment="排序权重")
+    is_default = Column(TINYINT, nullable=False, default=0, index=True,
+                        comment="是否为默认模型（Agent 未显式绑定模型时使用；全局唯一）")
     user_id = Column(String(64), nullable=True, index=True, comment="用户ID（可选）")
     created_at = Column(DateTime, nullable=False, default=datetime.now, comment="创建时间")
     updated_at = Column(DateTime, nullable=False, default=datetime.now, onupdate=datetime.now, comment="更新时间")
@@ -125,12 +156,19 @@ class ModelCompareModel(Base):
             "max_output_tokens": self.max_output_tokens,
             "supports_streaming": bool(self.supports_streaming),
             "supports_thinking": bool(self.supports_thinking),
+            "thinking_effort": self.thinking_effort or "auto",
+            "thinking_budget_tokens": self.thinking_budget_tokens,
+            "thinking_protocol": self.thinking_protocol or "auto",
+            "supports_temperature": True if self.supports_temperature is None else bool(self.supports_temperature),
+            "timeout_seconds": self.timeout_seconds,
             "use_max_completion_tokens": bool(self.use_max_completion_tokens),
             "input_price_per_1m": float(self.input_price_per_1m) if self.input_price_per_1m else 0.0,
             "output_price_per_1m": float(self.output_price_per_1m) if self.output_price_per_1m else 0.0,
             "api_config_id": self.api_config_id,
             "custom_params": self.custom_params,
+            "supported_tools": list(self.supported_tools) if self.supported_tools else [],
             "tags": self.tags if self.tags else [],
+            "is_default": bool(self.is_default),
             "status": self.status,
             "last_test_at": self.last_test_at.isoformat() if self.last_test_at else None,
             "last_test_latency_ms": self.last_test_latency_ms,

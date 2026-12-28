@@ -17,7 +17,10 @@ from loguru import logger as runtime_logger
 
 from core.llm.base.base_llm import (
     BaseLLM,
+    ChatCompletionResult,
     chat_completion_diagnostics,
+    extract_chat_completion_content,
+    record_chat_completion_diagnostics,
     retry_with_backoff,
 )
 from core.llm.openai_compatible_url import normalize_chat_completions_url
@@ -53,6 +56,9 @@ class GenericOpenAICompatibleLLM(BaseLLM):
     
     temperature: float = 0.7
     """生成时的温度参数，控制随机性"""
+
+    send_temperature: bool = True
+    """是否向请求体发送 temperature（部分推理/思考模型不支持自定义温度）"""
     
     max_tokens: Optional[int] = None
     """生成的最大 token 数"""
@@ -160,11 +166,12 @@ class GenericOpenAICompatibleLLM(BaseLLM):
             # 纯文本：content是字符串
             content = prompt
         
-        data = {
+        data: Dict[str, Any] = {
             "model": self.model_name,
             "messages": [{"role": "user", "content": content}],
-            "temperature": self.temperature
         }
+        if self.send_temperature and self.temperature is not None:
+            data["temperature"] = self.temperature
         
         # 处理 max_tokens 参数
         if self.use_max_completion_tokens:
@@ -206,6 +213,24 @@ class GenericOpenAICompatibleLLM(BaseLLM):
                 timeout=self.timeout,
                 proxies=proxies
             )
+            # 推理/思考模型若拒绝 temperature 参数，自动移除 temperature 重试一次
+            if (
+                response.status_code == 400
+                and "temperature" in data
+                and "temperature" in (response.text or "").lower()
+            ):
+                logger.warning(
+                    f"GenericOpenAICompatibleLLM 收到 HTTP 400，上游拒绝 temperature，自动移除后重试: {response.text[:300]}"
+                )
+                retry_data = dict(data)
+                retry_data.pop("temperature", None)
+                response = requests.post(
+                    normalized_api_url,
+                    headers=headers,
+                    json=retry_data,
+                    timeout=self.timeout,
+                    proxies=proxies
+                )
             
             # 计算响应时间
             response_time_ms = int((time.time() - start_time) * 1000)
@@ -242,22 +267,16 @@ class GenericOpenAICompatibleLLM(BaseLLM):
             
             # 解析响应
             response_data = response.json()
-            runtime_logger.info(
-                "GenericOpenAICompatibleLLM 响应诊断: {}",
-                chat_completion_diagnostics(response_data, data),
-            )
+            diag = chat_completion_diagnostics(response_data, data)
+            runtime_logger.info("GenericOpenAICompatibleLLM 响应诊断: {}", diag)
             
             if "choices" in response_data and len(response_data["choices"]) > 0:
-                choice = response_data["choices"][0]
-                
-                # 兼容不同格式的响应
-                if "message" in choice:
-                    content = choice["message"].get("content", "")
-                elif "text" in choice:
-                    # 某些旧版 API 可能使用 text 字段
-                    content = choice["text"]
-                else:
-                    content = ""
+                content, reasoning = extract_chat_completion_content(response_data)
+                record_chat_completion_diagnostics(
+                    self,
+                    diag,
+                    reasoning_fallback=reasoning if not content.strip() else None,
+                )
                 
                 # 提取 usage 信息并记录追踪
                 usage = response_data.get("usage", {})
@@ -372,6 +391,75 @@ class GenericOpenAICompatibleLLM(BaseLLM):
             logger.error(f"解析错误响应失败: {str(e)}")
             logger.error(f"原始响应: {response.text[:500]}")
     
+    def chat_complete(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        stop: Optional[List[str]] = None,
+        **kwargs: Any,
+    ) -> ChatCompletionResult:
+        """多轮 OpenAI 兼容 Chat Completions（支持 Native Tool Calling 与 JSON Mode）。"""
+        normalized_api_url = self._normalize_api_url(self.api_url)
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        if self.extra_headers:
+            headers.update(self.extra_headers)
+
+        data: Dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+        }
+        if self.send_temperature and self.temperature is not None:
+            data["temperature"] = self.temperature
+        if self.use_max_completion_tokens:
+            if self.max_completion_tokens is not None:
+                data["max_completion_tokens"] = self.max_completion_tokens
+            elif self.max_tokens is not None:
+                data["max_completion_tokens"] = self.max_tokens
+        elif self.max_tokens is not None:
+            data["max_tokens"] = self.max_tokens
+        if stop:
+            data["stop"] = stop
+        if self.extra_body:
+            data.update(self.extra_body)
+        thinking_effort = kwargs.get("thinking_effort")
+        thinking_budget_tokens = kwargs.get("thinking_budget_tokens")
+        if thinking_effort is not None or thinking_budget_tokens is not None:
+            from core.llm.base.base_llm import resolve_llm_thinking_override
+            override = resolve_llm_thinking_override(
+                self,
+                thinking_effort=thinking_effort,
+                thinking_budget_tokens=thinking_budget_tokens,
+            )
+            if override:
+                for k in ("reasoning_effort", "thinking", "enable_thinking", "thinking_budget"):
+                    data.pop(k, None)
+                data.update(override)
+        if tools:
+            data["tools"] = tools
+            if tool_choice is not None:
+                data["tool_choice"] = tool_choice
+        if response_format:
+            data["response_format"] = response_format
+
+        from core.llm.base.base_llm import summarize_message_content_for_tracking
+        prompt_summary = (
+            summarize_message_content_for_tracking(messages[-1].get("content"), max_len=4000)
+            if messages
+            else ""
+        )
+        return self._post_chat_completions(
+            post_url=normalized_api_url,
+            headers=headers,
+            payload=data,
+            prompt_for_tracking=prompt_summary,
+        )
+
     @property
     def _identifying_params(self) -> Mapping[str, Any]:
         """获取识别参数"""

@@ -105,13 +105,25 @@
             <div class="card-title-row">
               <h3 class="card-title">{{ item.name }}</h3>
               <div class="card-title-trail">
-                <div class="status-badge" :class="`status-badge--${item.status}`">
+                <div
+                  class="status-badge"
+                  :class="`status-badge--${isOrphanedItem(item) ? 'failed' : item.status}`"
+                >
                   <span class="status-indicator"></span>
-                  {{ getStatusText(item.status) }}
+                  {{ isOrphanedItem(item) ? '运行中断' : getStatusText(item.status) }}
                 </div>
                 <div class="card-actions" @click.stop>
                   <el-button
-                    v-if="item.status === 'running' || item.status === 'pending'"
+                    v-if="canResumeItem(item)"
+                    type="primary"
+                    text
+                    size="small"
+                    @click="handleResume(item)"
+                  >
+                    恢复
+                  </el-button>
+                  <el-button
+                    v-if="(item.status === 'running' || item.status === 'pending') && !isOrphanedItem(item)"
                     type="danger"
                     text
                     size="small"
@@ -328,6 +340,35 @@ function goToDetail(id: string) {
 function goToAgent(agentId: string) {
   if (agentId) {
     router.push(`/agents/${agentId}`)
+  }
+}
+
+function isOrphanedItem(item: BacktestListItem): boolean {
+  return (item.status === 'running' || item.status === 'pending') && item.workerAlive === false
+}
+
+function canResumeItem(item: BacktestListItem): boolean {
+  return item.status === 'failed' || item.status === 'cancelled' || isOrphanedItem(item)
+}
+
+async function handleResume(item: BacktestListItem) {
+  try {
+    await ElMessageBox.confirm(
+      `确定恢复回测「${item.name}」吗？（有断点将原地续跑，无断点则从起点恢复）`,
+      '恢复回测',
+      { type: 'info', confirmButtonText: '恢复', cancelButtonText: '取消' }
+    )
+    const res = await backtestApi.resume(item.id)
+    ElMessage.success(
+      res.resumedFromCheckpoint
+        ? `已从断点（第 ${res.resumedStep ?? 0} 步）恢复`
+        : '已恢复执行'
+    )
+    await fetchList()
+  } catch (error) {
+    if (error !== 'cancel') {
+      ElMessage.error('恢复失败')
+    }
   }
 }
 

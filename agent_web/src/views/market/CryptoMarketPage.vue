@@ -20,7 +20,7 @@
             <strong class="current-symbol">{{ form.symbol }}</strong>
             <el-button class="favorite-button" text :type="isFavorite ? 'primary' : 'default'" :icon="isFavorite ? StarFilled : Star" :loading="favoriteLoading" :aria-label="isFavorite ? '取消自选' : '添加自选'" :title="isFavorite ? '取消自选' : '添加自选'" @click="toggleFavorite" />
           </div>
-          <el-select v-model="searchSelection" class="symbol-search" filterable remote remote-show-suffix clearable :remote-method="loadSymbols" :loading="searchLoading" aria-label="搜索其他交易对" placeholder="搜索币种，如 BTC / ETH" no-match-text="未找到匹配交易对" @change="onSearchSelect">
+          <el-select v-model="searchSelection" class="symbol-search" filterable remote remote-show-suffix clearable :remote-method="loadSymbols" :loading="searchLoading" aria-label="搜索其他交易对" placeholder="搜索币种或美股，如 BTC / AAPL" no-match-text="未找到匹配交易对" @change="onSearchSelect">
             <template #prefix><el-icon><Search /></el-icon></template>
             <el-option v-for="item in availableSymbols" :key="item" :label="item" :value="item" />
           </el-select>
@@ -40,28 +40,43 @@
         <details class="raw-indicators"><summary>查看指标数值</summary><dl class="facts"><div v-for="item in indicatorRows" :key="item.label"><dt>{{ item.label }}</dt><dd>{{ price(item.value) }}</dd></div></dl></details>
       </aside>
 
-      <section class="surface watchlist">
-        <div class="section-heading"><h2>我的自选 <small>{{ favorites.length }}</small></h2><el-button link type="primary" @click="managing = !managing">{{ managing ? '完成管理' : '管理自选' }}</el-button></div>
-        <p v-if="favoritesError" class="list-message" role="alert">自选加载失败 <el-button link type="primary" @click="loadFavorites">重试</el-button></p>
-        <p v-else-if="!favorites.length" class="list-message">搜索交易对，点击名称旁的星标添加自选。</p>
-        <div v-else class="table-scroll"><table><thead><tr><th>交易对</th><th>最新价</th><th>24H 涨跌</th><th>24H 成交量</th><th>趋势 · 1h</th><th v-if="managing">操作</th></tr></thead><tbody><tr v-for="item in favorites" :key="item.symbol" :class="{ current: item.symbol === form.symbol }"><td><button class="symbol-link" @click="selectSymbol(item.symbol)">{{ item.symbol }}</button></td><td>{{ price(quotes[item.symbol]?.latestPrice) }}</td><td :class="tone(quotes[item.symbol]?.change24h)">{{ percent(quotes[item.symbol]?.change24h, true) }}</td><td>{{ compact(quotes[item.symbol]?.volume24h) }}</td><td>{{ trendLabel(quotes[item.symbol]?.recommendation) }}</td><td v-if="managing"><el-button link type="danger" :disabled="favoriteLoading" @click="removeFavorite(item.symbol)">移除</el-button></td></tr></tbody></table></div>
-      </section>
+      <WatchlistPanel
+        ref="watchlistPanelRef"
+        class="watchlist-wrap"
+        :active-symbol="form.symbol"
+        @select="selectSymbol"
+        @changed="handleWatchlistChanged"
+      />
     </div>
+
+    <WatchlistAddDialog
+      v-model="addWatchlistOpen"
+      :draft="addWatchlistDraft"
+      @saved="handleWatchlistSaved"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, Search, Star, StarFilled } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import { chartTheme } from '@/styles/chartTheme'
 import { marketApi } from '@/api/market'
-import type { FavoriteSymbolItem, KlineItem, MarketIndicators, MarketInterval } from '@/api/market'
+import type { EnrichedFavoriteItem, FavoriteSymbolItem, KlineItem, MarketIndicators, MarketInterval } from '@/api/market'
+import { US_STOCK_SWAP_INST_IDS } from '@/constants/symbols'
+import WatchlistPanel from '@/components/WatchlistPanel.vue'
+import WatchlistAddDialog, { type WatchlistDraft } from '@/components/WatchlistAddDialog.vue'
 
+const route = useRoute()
 const overviewSymbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']
 const intervals: MarketInterval[] = ['15m', '1h', '4h', '1d']
-const form = ref<{ symbol: string; interval: MarketInterval }>({ symbol: 'BTCUSDT', interval: '1h' })
+const form = ref<{ symbol: string; interval: MarketInterval }>({
+  symbol: typeof route.query.symbol === 'string' && route.query.symbol.trim() ? route.query.symbol.trim() : 'BTCUSDT',
+  interval: '1h',
+})
 const indicators = ref<MarketIndicators | null>(null)
 const klines = ref<KlineItem[]>([])
 const favorites = ref<FavoriteSymbolItem[]>([])
@@ -73,17 +88,18 @@ const loading = ref(false)
 const refreshing = ref(false)
 const favoriteLoading = ref(false)
 const searchLoading = ref(false)
-const managing = ref(false)
-const favoritesError = ref(false)
 const error = ref('')
 const updatedAt = ref('')
 const chartEl = ref<HTMLDivElement>()
+const watchlistPanelRef = ref<{ reload: (force?: boolean) => Promise<void> }>()
+const addWatchlistOpen = ref(false)
+const addWatchlistDraft = ref<WatchlistDraft | null>(null)
 let chart: echarts.ECharts | undefined
 let resizeObserver: ResizeObserver | undefined
 let requestId = 0
 let searchId = 0
 let disposed = false
-const availableSymbols = computed(() => searchKeyword.value ? searchResults.value : [...new Set([form.value.symbol, ...overviewSymbols, ...favorites.value.map(item => item.symbol)])])
+const availableSymbols = computed(() => searchKeyword.value ? searchResults.value : [...new Set([form.value.symbol, ...overviewSymbols, ...favorites.value.map(item => item.symbol), ...US_STOCK_SWAP_INST_IDS])])
 const symbolKey = (symbol: string) => symbol.replace(/[-/]/g, '').toUpperCase()
 const currentFavorite = computed(() => favorites.value.find(item => symbolKey(item.symbol) === symbolKey(form.value.symbol)))
 const isFavorite = computed(() => !!currentFavorite.value)
@@ -146,39 +162,54 @@ function onSearchSelect(symbol?: string) {
 }
 function selectSymbol(symbol: string) { if (form.value.symbol === symbol) return; form.value.symbol = symbol; void fetchData() }
 function selectInterval(interval: MarketInterval) { if (form.value.interval === interval) return; form.value.interval = interval; void fetchData() }
-async function loadQuotes() {
-  const symbols = [...new Set([...overviewSymbols, ...favorites.value.map(item => item.symbol)])]
-  await Promise.allSettled(symbols.map(async symbol => {
+async function loadOverviewQuotes() {
+  await Promise.allSettled(overviewSymbols.map(async symbol => {
     try { const result = await marketApi.getIndicators({ symbol, interval: '1h' }); if (!disposed) quotes.value[symbol] = result }
     catch { if (!disposed) quotes.value[symbol] = undefined }
   }))
 }
-async function loadFavorites() {
-  favoritesError.value = false
-  try { const result = await marketApi.getFavorites(); if (!disposed) favorites.value = result.list ?? [] }
-  catch { favoritesError.value = true }
+function handleWatchlistChanged(items: EnrichedFavoriteItem[]) {
+  favorites.value = items
+}
+function handleWatchlistSaved() {
+  void watchlistPanelRef.value?.reload(false)
 }
 async function toggleFavorite() {
   if (favoriteLoading.value) return
   const symbol = form.value.symbol
   if (currentFavorite.value) { await removeFavorite(currentFavorite.value.symbol); return }
-  favoriteLoading.value = true
-  try { await marketApi.addFavorite({ symbol, name: symbol.replace(/-?USDT$/, '') }); await loadFavorites(); await loadQuotes(); ElMessage.success('已添加自选') }
-  catch { ElMessage.error('添加自选失败') }
-  finally { favoriteLoading.value = false }
+  const latestNum = number(indicators.value?.latestPrice)
+  addWatchlistDraft.value = {
+    symbol,
+    instType: symbol.toUpperCase().endsWith('-SWAP') ? 'SWAP' : 'SPOT',
+    source: 'manual',
+    bias: indicators.value?.recommendation === 'bullish' ? 'long' : indicators.value?.recommendation === 'bearish' ? 'short' : 'neutral',
+    addedPrice: latestNum,
+  }
+  addWatchlistOpen.value = true
 }
 async function removeFavorite(symbol: string) {
   favoriteLoading.value = true
-  try { await marketApi.removeFavorite(symbol); favorites.value = favorites.value.filter(item => item.symbol !== symbol); ElMessage.success('已移除自选') }
+  try {
+    await marketApi.removeFavorite(symbol)
+    favorites.value = favorites.value.filter(item => item.symbol !== symbol)
+    void watchlistPanelRef.value?.reload(false)
+    ElMessage.success('已移除自选')
+  }
   catch { ElMessage.error('移除自选失败') }
   finally { favoriteLoading.value = false }
 }
 async function refreshAll() {
   if (refreshing.value) return
   refreshing.value = true
-  try { await Promise.all([fetchData(), loadFavorites().then(loadQuotes)]) }
+  try { await Promise.all([fetchData(), loadOverviewQuotes(), watchlistPanelRef.value?.reload(true)]) }
   finally { refreshing.value = false }
 }
+watch(() => route.query.symbol, (val) => {
+  if (typeof val === 'string' && val.trim() && val.trim() !== form.value.symbol) {
+    selectSymbol(val.trim())
+  }
+})
 async function fetchData() {
   const id = ++requestId
   const params = { ...form.value }
@@ -247,9 +278,10 @@ h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -.6px; } h2 { margin: 0; 
 .market-grid { display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 16px; align-items: start; }.surface { background: white; border: 1px solid #e4eaf2; border-radius: 12px; min-width: 0; }.chart-panel { padding: 20px 20px 14px; }.chart-toolbar { flex-wrap: wrap; }.symbol-controls { gap: 4px; }.symbol-controls .el-select { width: 190px; }.symbol-controls :deep(.el-select__wrapper) { box-shadow: none; font-size: 17px; font-weight: 650; padding-left: 0; }.favorite-button { font-size: 20px; }.intervals { display: flex; padding: 3px; border: 1px solid #e4eaf2; border-radius: 8px; }.intervals button { padding: 6px 13px; border: 0; border-radius: 5px; background: white; color: #718096; font: inherit; font-size: 12px; cursor: pointer; transition: background .16s; }.intervals button:hover { background: #f1f5ff; }.intervals button.active { background: #2563eb; color: white; }
 .quote-head { justify-content: flex-start; flex-wrap: wrap; gap: 12px; margin: 14px 0 18px; }.quote-head > strong { font-size: 30px; letter-spacing: -.8px; }.quote-head > span { font-size: 13px; }.chart { height: clamp(320px, 42vh, 490px); width: 100%; }.chart.hidden { display: none; }.chart-message { min-height: 320px; display: flex; align-items: center; justify-content: center; gap: 12px; color: #8591a5; }
 .snapshot { padding: 22px; grid-column: 2; grid-row: 1 / span 2; }.trend { display: block; margin: 20px 0 6px; font-size: 26px; letter-spacing: -.5px; }.scope { display: block; }.facts { margin: 18px 0; }.facts > div, .signals > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid #f0f3f8; font-size: 13px; }.facts dt, .signals span { color: #718096; }.facts dd { margin: 0; font-weight: 500; }.signals { border-top: 1px solid #e9eef5; padding-top: 20px; }.signals h2 { margin-bottom: 8px; }.signals strong { font-size: 12px; font-weight: 500; }.signals small { margin-left: 8px; color: #334155; }.insight { margin: 18px 0 0; padding: 14px; background: #f2f6ff; border-left: 3px solid #2563eb; border-radius: 4px; font-size: 12px; line-height: 1.9; color: #52657f; }.raw-indicators { margin-top: 18px; font-size: 12px; color: #718096; }.raw-indicators summary { cursor: pointer; padding: 8px 0; }.raw-indicators .facts { margin: 0; }
-.watchlist { grid-column: 1; padding: 16px 20px 8px; }.section-heading { margin-bottom: 10px; }.section-heading small { font-weight: 400; font-size: 12px; color: #94a3b8; margin-left: 8px; }.table-scroll { overflow-x: auto; }table { border-collapse: collapse; width: 100%; font-size: 12px; white-space: nowrap; }th { text-align: right; color: #8591a5; font-weight: 500; background: #f8fafd; padding: 10px 12px; }td { padding: 11px 12px; text-align: right; border-top: 1px solid #f0f3f8; }th:first-child, td:first-child { text-align: left; }tr.current td { background: #f7faff; }.symbol-link { font: inherit; font-weight: 600; border: 0; padding: 0; background: none; cursor: pointer; color: #243249; }.symbol-link:hover { color: #2563eb; }.list-message { padding: 20px 0; color: #8591a5; font-size: 13px; }.positive { color: #0d9b65; }.negative { color: #df4651; }.blue { color: #2563eb; }button:focus-visible, summary:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; }
+.watchlist-wrap { grid-column: 1; }
+.positive { color: #0d9b65; }.negative { color: #df4651; }.blue { color: #2563eb; }button:focus-visible, summary:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; }
 @media (max-width: 1200px) { .market-grid { grid-template-columns: minmax(0, 1fr) 260px; }.snapshot { padding: 18px; }.ticker, .breadth { padding: 14px; }.ticker strong, .breadth strong { font-size: 18px; }.quote-unit { display: none; } }
-@media (max-width: 960px) { .market-grid { grid-template-columns: 1fr; }.snapshot { grid-column: 1; grid-row: auto; }.watchlist { grid-row: 2; }.overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }.ticker, .breadth { border-bottom: 1px solid #edf1f7; }.refresh-area > span { display: none; } }
+@media (max-width: 960px) { .market-grid { grid-template-columns: 1fr; }.snapshot { grid-column: 1; grid-row: auto; }.watchlist-wrap { grid-row: 2; }.overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }.ticker, .breadth { border-bottom: 1px solid #edf1f7; }.refresh-area > span { display: none; } }
 @media (max-width: 600px) { .market-page { padding: 16px; }.chart-panel { padding: 14px; }h1 { font-size: 22px; }.quote-head > strong { font-size: 26px; }.chart-toolbar { gap: 10px; }.intervals { width: 100%; }.intervals button { flex: 1; }.chart { height: 340px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
 </style>

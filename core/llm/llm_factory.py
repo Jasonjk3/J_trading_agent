@@ -40,13 +40,13 @@ class LLMFactory:
     
     # 方式1：环境变量方式（Agent 用）
     llm = LLMFactory.create_llm(
-        model_name="gpt-4o",
-        api_key_env="OPENAI_API_KEY"
+        model_name="deepseek-chat",
+        api_key_env="DEEPSEEK_API_KEY"
     )
     
     # 方式2：直接传递方式（网关用）
     llm = LLMFactory.create_llm_direct(
-        model_name="gpt-4o",
+        model_name="deepseek-chat",
         api_key="sk-xxx",
         api_url="https://api.third-party.com/v1/chat/completions",
         api_type=ApiType.GENERIC
@@ -63,6 +63,7 @@ class LLMFactory:
         "gpt": ApiType.OPENAI,
         "o1": ApiType.OPENAI,
         "o3": ApiType.OPENAI,
+        "o4": ApiType.OPENAI,
     }
     
     @classmethod
@@ -183,14 +184,22 @@ class LLMFactory:
             max_tokens = kwargs.get("max_tokens")
             use_max_completion_tokens = kwargs.get("use_max_completion_tokens", False)
             
-            # 自动检测是否需要使用 max_completion_tokens（o 系列模型）
+            # 自动检测是否需要使用 max_completion_tokens（o1/o3/o4/gpt-5 系列推理模型）
             model_name_lower = model_name.lower()
-            if model_name_lower.startswith(("o1", "o3")):
+            if model_name_lower.startswith(("o1", "o3", "o4", "gpt-5")):
                 use_max_completion_tokens = True
+
+            send_temperature = kwargs.get("send_temperature")
+            if send_temperature is False and api_type in (ApiType.OPENAI, ApiType.DEEPSEEK):
+                api_type = ApiType.GENERIC
+            if kwargs.get("extra_body") and api_type in (ApiType.OPENAI, ApiType.DEEPSEEK):
+                api_type = ApiType.GENERIC
             
             if api_type == ApiType.GENERIC:
                 # 通用客户端支持灵活配置
                 llm_params["use_max_completion_tokens"] = use_max_completion_tokens
+                if send_temperature is not None:
+                    llm_params["send_temperature"] = bool(send_temperature)
                 if max_tokens is not None:
                     llm_params["max_tokens"] = max_tokens
             elif use_max_completion_tokens and max_tokens is not None:

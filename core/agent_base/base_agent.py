@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from datetime import datetime
 from loguru import logger
 import json
+import os
 
 from core.models.agent_models import AgentInfo, AgentStatus
 from core.llm.base.base_llm import BaseLLM
@@ -22,11 +23,12 @@ class BaseAgent(ABC):
     """智能体基类"""
     
     # ==================== 全局默认 LLM 配置 ====================
+    # 这里不写死 model_name / api_key_env：
+    # 模型由 _get_llm_config() 运行时解析（DEFAULT_LLM_MODEL > 子类配置 > 按可用 key 推断），
+    # 因此代码中不存在「默认 gpt-4o」这种硬编码。
     LLM_CONFIG: Dict[str, Any] = {
-        "model_name": LLMModels.GPT_4O,  # 默认使用 GPT-4O
         "temperature": 0.7,
         "max_tokens": 2048,
-        "api_key_env": LLMModels.OPENAI_API_KEY_ENV
     }
 
     def __init__(
@@ -595,44 +597,28 @@ class BaseAgent(ABC):
         instance_config = getattr(self, '_instance_llm_config', None)
         if instance_config and isinstance(instance_config, dict):
             config.update(instance_config)
-        
+
+        # 只保留温度 / 长度等参数：模型与密钥统一由数据库（「模型管理」）解析后注入，
+        # 这里不再根据环境变量推断 model_name / api_key_env，也不构造 LLM。
         return config
     
     def _get_llm(self) -> Optional[BaseLLM]:
         """
-        获取LLM实例（延迟初始化）
-        
-        子类可以覆盖此方法自定义LLM获取逻辑。
-        默认实现使用LLMFactory创建LLM实例。
-        
-        Returns:
-            LLM实例，如果创建失败则返回None
+        返回已注入的 LLM 实例。
+
+        模型统一由数据库（「模型管理」）解析后注入：
+        - 启动期：init_services 读取默认模型（is_default=1）并注入；
+        - 请求期：AgentConversationService 按用户选择的模型注入。
+        这里不再用环境变量现造模型，因此不存在本地默认兜底模型。
         """
-        # 使用getattr确保属性存在，避免AttributeError
-        if not getattr(self, 'llm', None):
-            try:
-                from core.llm.llm_factory import LLMFactory
-                
-                # 获取合并后的配置
-                config = self._get_llm_config()
-                
-                # 创建LLM实例（直接传入配置参数）
-                self.llm = LLMFactory.create_llm(**config)
-                
-                if self.llm:
-                    logger.debug(
-                        f"{self.__class__.__name__} 成功获取LLM实例 "
-                        f"(type={config.get('llm_type')}, "
-                        f"temp={config.get('temperature')}, "
-                        f"max_tokens={config.get('max_tokens')})"
-                    )
-                else:
-                    logger.warning(f"{self.__class__.__name__} 获取LLM实例失败")
-            except Exception as e:
-                logger.error(f"{self.__class__.__name__} 获取LLM实例时发生错误: {e}", exc_info=True)
-                self.llm = None
-        
-        return self.llm
+        llm = getattr(self, "llm", None)
+        if not llm and not getattr(self, "_llm_missing_logged", False):
+            self._llm_missing_logged = True
+            logger.warning(
+                f"{self.__class__.__name__} 尚未绑定 LLM："
+                "请在「模型管理」中把某个模型设为默认模型（或给该 Agent 指定模型）"
+            )
+        return llm
     
     # ==================== LLM 调用（标准化）====================
     

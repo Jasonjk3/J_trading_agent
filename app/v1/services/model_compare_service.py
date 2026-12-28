@@ -101,6 +101,24 @@ class ModelCompareService:
         self._model_cache: Dict[str, Dict[str, Any]] = {}
         self._cache_loaded: bool = False
 
+    async def _get_api_config_provider_map(
+        self,
+        session: AsyncSession
+    ) -> Dict[int, str]:
+        """获取 API 配置 ID -> 供应商名称映射"""
+        configs = await crud.get_api_configs(session)
+        return {c.id: c.provider for c in configs if c.provider}
+
+    @staticmethod
+    def _resolve_model_provider(
+        model,
+        config_provider_map: Dict[int, str]
+    ) -> str:
+        """优先使用模型关联 API 配置的供应商，未关联时回退到模型自身 provider"""
+        if model.api_config_id and model.api_config_id in config_provider_map:
+            return config_provider_map[model.api_config_id]
+        return model.provider
+
     async def _load_model_cache(self, session: AsyncSession) -> None:
         """
         从数据库加载模型配置到缓存
@@ -110,12 +128,14 @@ class ModelCompareService:
         """
         try:
             models = await crud.get_models(session, is_active=True)
+            config_provider_map = await self._get_api_config_provider_map(session)
             self._model_cache = {}
             for model in models:
+                resolved_provider = self._resolve_model_provider(model, config_provider_map)
                 self._model_cache[model.model_id] = {
                     "id": model.id,
                     "name": model.name,
-                    "provider": model.provider,
+                    "provider": resolved_provider,
                     "description": model.description,
                     "max_tokens": model.max_tokens,
                     "supports_streaming": bool(model.supports_streaming),
@@ -124,7 +144,7 @@ class ModelCompareService:
                     "output_price_per_1m": float(model.output_price_per_1m) if model.output_price_per_1m else 0,
                     "api_config_id": model.api_config_id,
                     "status": model.status,
-                    "api_key_env": _get_api_key_env_for_provider(model.provider),
+                    "api_key_env": _get_api_key_env_for_provider(resolved_provider),
                 }
             self._cache_loaded = True
             logger.info(f"已从数据库加载 {len(self._model_cache)} 个模型配置")
@@ -196,11 +216,13 @@ class ModelCompareService:
         """
         # 从数据库加载模型
         db_models = await crud.get_models(session, is_active=True)
+        config_provider_map = await self._get_api_config_provider_map(session)
         
         models: List[ModelInfo] = []
         providers_dict: Dict[str, List[str]] = {}
 
         for db_model in db_models:
+            resolved_provider = self._resolve_model_provider(db_model, config_provider_map)
             # 获取价格信息（优先使用数据库配置）
             cost_info = None
             if db_model.input_price_per_1m or db_model.output_price_per_1m:
@@ -222,7 +244,7 @@ class ModelCompareService:
             model_info = ModelInfo(
                 id=db_model.model_id,
                 name=db_model.name,
-                provider=db_model.provider,
+                provider=resolved_provider,
                 description=db_model.description,
                 enabled=bool(db_model.is_active),
                 max_tokens=db_model.max_tokens,
@@ -233,7 +255,7 @@ class ModelCompareService:
             models.append(model_info)
 
             # 按提供商分组
-            provider = db_model.provider
+            provider = resolved_provider
             if provider not in providers_dict:
                 providers_dict[provider] = []
             providers_dict[provider].append(db_model.model_id)
@@ -242,7 +264,7 @@ class ModelCompareService:
             self._model_cache[db_model.model_id] = {
                 "id": db_model.id,
                 "name": db_model.name,
-                "provider": db_model.provider,
+                "provider": resolved_provider,
                 "description": db_model.description,
                 "max_tokens": db_model.max_tokens,
                 "supports_streaming": bool(db_model.supports_streaming),
@@ -251,7 +273,7 @@ class ModelCompareService:
                 "output_price_per_1m": float(db_model.output_price_per_1m) if db_model.output_price_per_1m else 0,
                 "api_config_id": db_model.api_config_id,
                 "status": db_model.status,
-                "api_key_env": _get_api_key_env_for_provider(db_model.provider),
+                "api_key_env": _get_api_key_env_for_provider(resolved_provider),
             }
 
         # 构建提供商列表
@@ -817,9 +839,12 @@ class ModelCompareService:
         data: ApiConfigUpdate
     ) -> Optional[ApiConfigResponse]:
         """更新 API 配置"""
-        update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+        update_data = data.model_dump(exclude_unset=True)
         config = await crud.update_api_config(session, config_id, update_data)
         if config:
+            if "provider" in update_data and config.provider:
+                await crud.sync_models_provider_by_api_config(session, config_id, config.provider)
+                self.clear_model_cache()
             await session.commit()
             return ApiConfigResponse(**config.to_dict(hide_key=True))
         return None
@@ -847,6 +872,18 @@ class ModelCompareService:
             await session.commit()
         return result
 
+    async def set_default_model(
+        self,
+        session: AsyncSession,
+        model_id: int,
+        user_id: Optional[str] = None
+    ) -> bool:
+        """设置默认模型（Agent 未显式绑定模型时使用它，全局唯一）"""
+        result = await crud.set_default_model(session, model_id, user_id)
+        if result:
+            await session.commit()
+        return result
+
     # ============================================================================
     # 2.0 新增：模型管理
     # ============================================================================
@@ -859,12 +896,20 @@ class ModelCompareService:
         is_active: Optional[bool] = None,
         user_id: Optional[str] = None
     ) -> List[ModelManageResponse]:
-        """获取管理的模型列表"""
+        """获取管理的模型列表（供应商与关联 API 配置保持一致）"""
         models = await crud.get_models(
-            session, provider=provider, status=status, 
+            session, status=status,
             is_active=is_active, user_id=user_id
         )
-        return [ModelManageResponse(**m.to_dict()) for m in models]
+        config_provider_map = await self._get_api_config_provider_map(session)
+        results: List[ModelManageResponse] = []
+        for m in models:
+            item = m.to_dict()
+            item["provider"] = self._resolve_model_provider(m, config_provider_map)
+            if provider and item["provider"] != provider:
+                continue
+            results.append(ModelManageResponse(**item))
+        return results
 
     async def get_managed_model(
         self,
@@ -874,7 +919,12 @@ class ModelCompareService:
         """获取单个管理的模型"""
         model = await crud.get_model_by_id(session, model_id)
         if model:
-            return ModelManageResponse(**model.to_dict())
+            item = model.to_dict()
+            if model.api_config_id:
+                cfg = await crud.get_api_config_by_id(session, model.api_config_id)
+                if cfg and cfg.provider:
+                    item["provider"] = cfg.provider
+            return ModelManageResponse(**item)
         return None
 
     async def create_managed_model(
@@ -884,6 +934,11 @@ class ModelCompareService:
     ) -> ModelManageResponse:
         """创建管理的模型"""
         model_data = data.model_dump()
+        # 绑定了 API 配置时，供应商与 API 配置保持一致
+        if model_data.get("api_config_id"):
+            cfg = await crud.get_api_config_by_id(session, model_data["api_config_id"])
+            if cfg and cfg.provider:
+                model_data["provider"] = cfg.provider
         # 转换价格字段为 Decimal
         if 'input_price_per_1m' in model_data:
             model_data['input_price_per_1m'] = Decimal(str(model_data['input_price_per_1m']))
@@ -892,6 +947,7 @@ class ModelCompareService:
         
         model = await crud.create_model(session, model_data)
         await session.commit()
+        self.clear_model_cache()
         return ModelManageResponse(**model.to_dict())
 
     async def update_managed_model(
@@ -901,16 +957,37 @@ class ModelCompareService:
         data: ModelManageUpdate
     ) -> Optional[ModelManageResponse]:
         """更新管理的模型"""
-        update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+        update_data = data.model_dump(exclude_unset=True)
+        existing = await crud.get_model_by_id(session, model_id)
+        if not existing:
+            return None
+
+        # 如果修改了 model_id，校验同用户下是否重复
+        new_model_id = update_data.get("model_id")
+        if new_model_id is not None:
+            new_model_id = new_model_id.strip()
+            update_data["model_id"] = new_model_id
+            if new_model_id != existing.model_id:
+                dup = await crud.get_model_by_model_id(session, new_model_id, user_id=existing.user_id)
+                if dup and dup.id != model_id:
+                    raise ValueError(f"模型 ID「{new_model_id}」已存在，请使用其他模型 ID")
+
+        # 绑定了 API 配置时，供应商与 API 配置保持一致
+        target_api_config_id = update_data["api_config_id"] if "api_config_id" in update_data else existing.api_config_id
+        if target_api_config_id:
+            cfg = await crud.get_api_config_by_id(session, target_api_config_id)
+            if cfg and cfg.provider:
+                update_data["provider"] = cfg.provider
         # 转换价格字段为 Decimal
-        if 'input_price_per_1m' in update_data:
-            update_data['input_price_per_1m'] = Decimal(str(update_data['input_price_per_1m']))
-        if 'output_price_per_1m' in update_data:
-            update_data['output_price_per_1m'] = Decimal(str(update_data['output_price_per_1m']))
+        if update_data.get("input_price_per_1m") is not None:
+            update_data["input_price_per_1m"] = Decimal(str(update_data["input_price_per_1m"]))
+        if update_data.get("output_price_per_1m") is not None:
+            update_data["output_price_per_1m"] = Decimal(str(update_data["output_price_per_1m"]))
         
         model = await crud.update_model(session, model_id, update_data)
         if model:
             await session.commit()
+            self.clear_model_cache()
             return ModelManageResponse(**model.to_dict())
         return None
 
@@ -1019,61 +1096,51 @@ class ModelCompareService:
         start_time = time.time()
         
         try:
-            # 获取 API 配置（从模型关联的 api_config 获取）
-            api_key = ""
-            api_url = None
-            api_type = ApiType.GENERIC
-            extra_headers = None
-            extra_body = None
-            
+            # 统一走 build_llm_from_managed_model，确保 custom_params、thinking 配置、temperature 兼容策略都被真实验证
+            from app.v1.services.managed_llm_service import build_llm_from_managed_model
+
             if model.api_config_id:
                 config = await crud.get_api_config_by_id(session, model.api_config_id)
-                if config:
-                    api_key_value = config.api_key
-                    # 检查 API 密钥是否有效（不是脱敏值）
-                    if api_key_value and api_key_value.strip() != "***" and len(api_key_value.strip()) > 3:
-                        api_key = api_key_value.strip()
-                        api_url = config.api_url
-                        api_type = config.api_type or ApiType.GENERIC
-                        extra_headers = config.extra_headers
-                        extra_body = config.extra_params
-                    else:
-                        logger.warning(f"模型 {model.model_id} 关联的 API 配置密钥无效（可能是脱敏值）")
-            
-            if not api_key:
+                api_key_value = (config.api_key or "").strip() if config else ""
+                if not api_key_value or api_key_value == "***" or len(api_key_value) <= 3:
+                    return ModelTestResult(
+                        id=model.id,
+                        model_id=model.model_id,
+                        name=model.name,
+                        status="unavailable",
+                        error="未配置有效 API Key，请先检查关联的 API 配置",
+                    )
+            else:
                 return ModelTestResult(
                     id=model.id,
                     model_id=model.model_id,
                     name=model.name,
                     status="unavailable",
-                    error="未配置 API Key，请先关联 API 配置"
+                    error="未配置 API Key，请先关联 API 配置",
                 )
-            
-            # 使用新的 LLMFactory.create_llm_direct 方法
-            llm = LLMFactory.create_llm_direct(
-                model_name=model.model_id,
-                api_key=api_key,
-                api_type=api_type,
-                api_url=api_url,
+
+            # 思考模型在极小输出预算下容易把 token 耗尽在 reasoning_content 中，测试时给足安全余量
+            test_output_tokens = 512 if bool(getattr(model, "supports_thinking", False)) else 64
+            llm, build_err, _ = await build_llm_from_managed_model(
+                session,
+                model.id,
                 temperature=0.1,
-                max_tokens=50,
-                use_max_completion_tokens=bool(model.use_max_completion_tokens),
-                extra_headers=extra_headers,
-                extra_body=extra_body,
+                timeout=float(timeout),
+                max_output_tokens_override=test_output_tokens,
             )
-            
+
             if not llm:
-                # 更新模型状态
+                err_text = build_err or "创建 LLM 实例失败"
                 await crud.update_model_test_status(
-                    session, model.id, "unavailable", 
-                    error="创建 LLM 实例失败"
+                    session, model.id, "unavailable",
+                    error=err_text
                 )
                 return ModelTestResult(
                     id=model.id,
                     model_id=model.model_id,
                     name=model.name,
                     status="unavailable",
-                    error="创建 LLM 实例失败"
+                    error=err_text
                 )
 
             # 调用模型

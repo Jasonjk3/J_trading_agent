@@ -12,6 +12,7 @@ from sqlalchemy import delete, func, or_, select, update
 from app.v1.crud.message_push_crud import get_config
 from app.v1.services.market_service import MarketService
 from app.v1.services.message_push_service import MessagePushService
+from lib.okx.symbol_utils import normalize_okx_symbol
 from models.inner_models.data_monitor_model import (
     MonitorEventModel, MonitorRuleModel, MonitorSampleModel, MonitorTaskModel, MonitorTemplateModel,
 )
@@ -263,7 +264,7 @@ async def evaluate_task(db, task_id: str):
             data = await market.get_indicators(task.symbol, "15m")
             value = float(data["rsi14"])
         else:
-            ticker = await market._get_market_service().get_ticker(task.symbol)
+            ticker = await market._get_market_service().get_ticker(normalize_okx_symbol(task.symbol))
             if task.rule_type != "threshold" or task.metric == "price":
                 value = float(ticker["last"])
             elif task.metric == "change":

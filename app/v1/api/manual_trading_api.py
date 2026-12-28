@@ -15,6 +15,7 @@ from app.public.dependencies.response import ApiResponse, ResponseCode
 from app.v1.schemas.manual_trading_schema import (
     CancelManualOrderRequest,
     PlaceManualOrderRequest,
+    PlacePositionTpSlRequest,
 )
 from app.v1.services.manual_trading_service import ManualTradingService
 from models.inner_models.user_model import UserModel
@@ -166,3 +167,24 @@ async def cancel_manual_order(
     except Exception as e:
         logger.error(f"撤销手工委托失败: {e}")
         return ApiResponse.failed_response(msg="撤销手工委托失败，请稍后重试", code=ResponseCode.SYSTEM_ERROR.value)
+
+
+@router.post("/algo-orders", summary="持仓一键设置策略止盈止损")
+async def place_position_tpsl_order(
+    request: PlacePositionTpSlRequest,
+    session: AsyncSession = Depends(get_db_session),
+    service: ManualTradingService = Depends(get_manual_trading_service),
+    current_user: UserModel = Depends(get_current_user),
+):
+    try:
+        result = await service.place_position_tpsl(
+            session=session,
+            user_id=current_user.id,
+            request=request,
+        )
+        return ApiResponse.success_response(msg=result.get("message") or "策略单下发成功", data=result)
+    except ValueError as e:
+        return ApiResponse.failed_response(msg=str(e), code=ResponseCode.FAILED.value)
+    except Exception as e:
+        logger.error(f"设置持仓策略止盈止损失败: {e}")
+        return ApiResponse.failed_response(msg=f"策略单下发失败：{e}", code=ResponseCode.SYSTEM_ERROR.value)

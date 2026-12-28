@@ -37,11 +37,10 @@ class IntelligentAssistantAgent(ConversationalAgentMixin, ToolLoaderMixin, Think
     DEFAULT_CAPABILITIES = ["chat", "conversation", "qa", "intent_routing"]
     
     # ==================== LLM 配置 ====================
+    # 模型不写死：由 DEFAULT_LLM_MODEL 或可用 key 在运行时解析（见 BaseAgent._get_llm_config）
     LLM_CONFIG = {
-        "model_name": LLMModels.GPT_4O,
         "temperature": 0.7,
         "max_tokens": 2048,
-        "api_key_env": LLMModels.OPENAI_API_KEY_ENV
     }
 
     def __init__(

@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import asdict
 
 from app.v1.services.agent_conversation_service import SYSTEM_INSTRUCTIONS, conversation_tools, tools_for_user
+from app.v1.services.quant_tool_registry import TOOLSET_VERSION_FLAT, TOOLSET_VERSION_ROUTED, quant_tool_router
 from core.agent_runtime.contracts import AgentRequest, ExecutionContext, PrincipalSnapshot, RuntimeInvocation
 from core.agent_runtime.facade import AgentRuntimeFacade, user_content
 from core.agent_runtime.llm_contracts import LLMMessage
@@ -66,12 +67,13 @@ class ConversationRunService:
         self.require_ready()
         if not user_id:
             raise RunError("AGENT_UNAUTHORIZED", "对话执行需要登录用户", 401)
+        toolset_version = TOOLSET_VERSION_ROUTED if self.conversation.settings.tool_routing_enabled else TOOLSET_VERSION_FLAT
         payload = {"message": request.message, "session_id": request.session_id,
                    "model_id": request.model_id, "images": request.images,
                    "agent_id": agent.agent_id, "system_prompt":
                        (getattr(agent, "_custom_system_prompt", None) or agent._get_system_prompt()) + "\n" + SYSTEM_INSTRUCTIONS,
                    "settings": asdict(self.conversation.settings), "runtime_version": "conversation-v2-durable",
-                   "toolset_version": "quant-read-v1"}
+                   "toolset_version": toolset_version}
         return await self.repository.submit(str(user_id), payload, idempotency_key, self.conversation.settings.history_messages)
 
     async def _worker(self):
@@ -166,7 +168,9 @@ class ConversationRunService:
             llm = await self.conversation._resolve_llm(agent, row.payload.get("model_id"), session, row.user_id)
         # Each tool gets a fresh DB session, not a transaction spanning model I/O.
         tools = []
-        include_quant = row.payload.get("toolset_version") == "quant-read-v1"
+        toolset_version = row.payload.get("toolset_version")
+        include_quant = toolset_version in {TOOLSET_VERSION_FLAT, TOOLSET_VERSION_ROUTED}
+        router = quant_tool_router() if toolset_version == TOOLSET_VERSION_ROUTED else None
         async with self.db.get_session() as session:
             templates = await tools_for_user(row.user_id, session, include_quant=include_quant)
         for template in templates:
@@ -176,7 +180,11 @@ class ConversationRunService:
                         tool = next(t for t in await tools_for_user(row.user_id, session, include_quant=include_quant) if t.name == name)
                         return await tool.callback(**kwargs)
                 return callback
-            tools.append(ConversationTool(template.name, template.description, template.parameters, bind(template.name), version=template.version))
+            tools.append(ConversationTool(
+                template.name, template.description, template.parameters, bind(template.name),
+                version=template.version, side_effect=template.side_effect,
+                group=template.group, always_expose=template.always_expose, tags=template.tags,
+            ))
         journal = RunJournal(self.repository, row.id, row.lease_token)
         context = ExecutionContext(PrincipalSnapshot(row.user_id, frozenset(t.name for t in tools)),
                                    row.payload["agent_id"], row.session_id, trace_id=row.trace_id, journal=journal)
@@ -191,7 +199,9 @@ class ConversationRunService:
                 pending = None
         request = AgentRequest(row.payload["message"], context, row.payload["system_prompt"],
                                history=tuple(history), images=tuple(row.payload.get("images") or []))
-        facade = AgentRuntimeFacade(ExistingLLMProvider(llm), tools, ConversationRuntimeSettings(**row.payload["settings"]))
+        facade = AgentRuntimeFacade(
+            ExistingLLMProvider(llm), tools, ConversationRuntimeSettings(**row.payload["settings"]), router=router,
+        )
         execution = await self.executor.execute(agent, {"task_id": row.id, "message": request.message, "session_id": row.session_id},
                                                context={"_conversation_runtime": RuntimeInvocation(facade, request)}, task_id=row.id)
         return execution.get("result") or {"success": False, "error_code": "AGENT_EXECUTION_FAILED", "error": "对话执行失败"}

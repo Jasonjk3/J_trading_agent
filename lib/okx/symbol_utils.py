@@ -2,6 +2,7 @@
 """
 OKX 交易对 / instId 规范化（与 app MarketService「大盘走势」一致）
 """
+from lib.okx.stock_perps import extract_stock_perp_base, stock_perp_inst_id
 
 
 def normalize_okx_symbol(symbol: str) -> str:
@@ -10,12 +11,17 @@ def normalize_okx_symbol(symbol: str) -> str:
 
     - ``BTCUSDT`` / ``btcusdt`` → ``BTC-USDT``
     - 已含 ``-`` 的（如 ``BTC-USDT``、``BTC-USDT-SWAP``）原样返回（仅 strip）
+    - 美股等股票类标的（OKX 无现货，仅有 USDT 永续）：
+      ``AAPL`` / ``AAPLUSDT`` / ``AAPL-USDT`` → ``AAPL-USDT-SWAP``
     """
     if not symbol or not isinstance(symbol, str):
         return symbol if isinstance(symbol, str) else ""
     s = symbol.strip()
     if not s:
         return s
+    stock_base = extract_stock_perp_base(s)
+    if stock_base:
+        return stock_perp_inst_id(stock_base)
     if "-" in s:
         return s
     s = s.upper()

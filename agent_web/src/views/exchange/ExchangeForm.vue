@@ -14,11 +14,20 @@
         :disabled="isEdit"
         @change="onExchangeChange"
       >
-        <el-option label="Binance" value="binance" />
         <el-option label="OKX" value="okx" />
-        <el-option label="Bybit" value="bybit" />
       </el-select>
       <p v-if="isEdit" class="form-tip">编辑时不可修改交易所</p>
+    </el-form-item>
+    <el-form-item label="账户环境" prop="isSandbox">
+      <el-radio-group v-model="form.isSandbox">
+        <el-radio-button :value="true">模拟盘（OKX 虚拟资金）</el-radio-button>
+        <el-radio-button :value="false">实盘（真实资金）</el-radio-button>
+      </el-radio-group>
+      <p class="form-tip">
+        {{ form.isSandbox
+          ? '请填写在 OKX「模拟交易 → API」页面创建的模拟盘 API Key，可与实盘账号同时运行。'
+          : '请填写 OKX 实盘 API Key（真实资金）；切勿将模拟盘 Key 选为实盘，否则测试连接会报 50101。' }}
+      </p>
     </el-form-item>
     <el-form-item label="API Key" prop="apiKey">
       <el-input
@@ -89,6 +98,7 @@ const emit = defineEmits<{
     passphrase?: string
     remark?: string
     readOnly: boolean
+    isSandbox: boolean
     enabled: boolean
   }]
 }>()
@@ -99,12 +109,13 @@ const needPassphrase = computed(() => EXCHANGE_NEEDS_PASSPHRASE.includes(form.ex
 
 const formRef = ref<FormInstance>()
 const form = reactive({
-  exchange: 'binance' as ExchangeCode,
+  exchange: 'okx' as ExchangeCode,
   apiKey: '',
   apiSecret: '',
   passphrase: '',
   remark: '',
   readOnly: false,
+  isSandbox: true,
   enabled: true,
 })
 
@@ -152,12 +163,13 @@ watch(
   () => [props.modelValue, props.editRecord] as const,
   ([visible, record]) => {
     if (visible) {
-      form.exchange = (record?.exchange ?? 'binance') as ExchangeCode
+      form.exchange = (record?.exchange ?? 'okx') as ExchangeCode
       form.apiKey = ''
       form.apiSecret = ''
       form.passphrase = ''
       form.remark = record?.remark ?? ''
       form.readOnly = record?.readOnly ?? false
+      form.isSandbox = record ? Boolean(record.isSandbox) : true
       form.enabled = record?.enabled ?? true
       formRef.value?.clearValidate()
     }
@@ -180,6 +192,7 @@ function validateAndEmit(): Promise<boolean> {
           ...(form.passphrase?.trim() ? { passphrase: form.passphrase.trim() } : {}),
           remark: form.remark?.trim() || undefined,
           readOnly: form.readOnly,
+          isSandbox: form.isSandbox,
           enabled: form.enabled,
         })
         resolve(true)

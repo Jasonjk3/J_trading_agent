@@ -127,7 +127,7 @@
               </div>
               <div class="config-item">
                 <span class="config-label">K线周期</span>
-                <span class="config-value">{{ getIntervalText(backtestFormData.interval) }}</span>
+                <span class="config-value">系统默认（1小时 · 自动聚合 4H/1D）</span>
               </div>
               <div class="config-item">
                 <span class="config-label">手续费</span>
@@ -212,7 +212,7 @@ import {
   Check, InfoFilled 
 } from '@element-plus/icons-vue'
 import BacktestConfigPanel from '@/components/backtest/BacktestConfigPanel.vue'
-import { backtestApi, type KlineInterval } from '@/api/backtest'
+import { backtestApi } from '@/api/backtest'
 import type { AgentListItem, ExchangeCode, TradingStyle, StrategyConfig } from '@/api/agents'
 import { decisionModeLabel } from '@/constants/ruleDecision'
 
@@ -226,7 +226,6 @@ interface BacktestFormData {
   agentId: string
   name: string
   timeRange: [string, string] | null
-  interval: KlineInterval
   initialCapital: number
   makerFee: number
   takerFee: number
@@ -239,10 +238,9 @@ const backtestFormData = reactive<BacktestFormData>({
   agentId: '',
   name: '',
   timeRange: null,
-  interval: '15m',
   initialCapital: 10000,
-  makerFee: 0.1,
-  takerFee: 0.1,
+  makerFee: 0.02,
+  takerFee: 0.05,
   slippage: 0.05,
   decisionMode: 'trader',
   llmCacheMode: 'fresh',
@@ -320,7 +318,6 @@ async function handleSubmit() {
         initialCapital: backtestFormData.initialCapital,
         exchange: selectedAgent.value.exchange || 'okx',
         symbols: selectedAgent.value.strategyConfig.symbols,
-        interval: backtestFormData.interval,
         makerFee: backtestFormData.makerFee,
         takerFee: backtestFormData.takerFee,
         slippage: backtestFormData.slippage,
@@ -342,18 +339,6 @@ function getExchangeText(exchange?: ExchangeCode) {
     bybit: 'Bybit'
   }
   return exchange ? map[exchange] : '-'
-}
-
-function getIntervalText(interval?: KlineInterval) {
-  const map: Record<KlineInterval, string> = {
-    '1m': '1分钟',
-    '5m': '5分钟',
-    '15m': '15分钟',
-    '1h': '1小时',
-    '4h': '4小时',
-    '1d': '日线'
-  }
-  return interval ? map[interval] : '-'
 }
 
 function getTradingStyleText(style?: TradingStyle) {

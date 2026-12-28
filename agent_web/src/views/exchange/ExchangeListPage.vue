@@ -3,7 +3,7 @@
     <div class="page-card">
       <div class="page-header">
         <h2 class="page-title">交易所配置</h2>
-        <p class="page-desc">管理用于量化交易的交易所 API 密钥，支持连接测试与启用/禁用。</p>
+        <p class="page-desc">管理用于量化交易的交易所 API 密钥，支持同时绑定 OKX 实盘与模拟盘账号并行运行。</p>
       </div>
 
       <div class="toolbar">
@@ -44,9 +44,20 @@
           header-cell-class-name="table-header"
           table-layout="auto"
         >
-          <el-table-column prop="exchange" label="交易所" min-width="116">
+          <el-table-column prop="exchange" label="交易所" min-width="104">
             <template #default="{ row }">
               <span class="exchange-name">{{ exchangeLabel(row.exchange) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="isSandbox" label="环境" min-width="96">
+            <template #default="{ row }">
+              <el-tag
+                :type="row.isSandbox ? 'warning' : 'danger'"
+                size="small"
+                effect="dark"
+              >
+                {{ row.isSandbox ? '模拟盘' : '实盘' }}
+              </el-tag>
             </template>
           </el-table-column>
           <el-table-column prop="remark" label="备注名" min-width="120">
@@ -151,12 +162,12 @@ function openAdd() { editRecord.value = null; dialogVisible.value = true }
 function openEdit(row: ExchangeAccountListItem) { editRecord.value = { ...row }; dialogVisible.value = true }
 async function handleDialogConfirm() { const ok = await formRef.value?.validateAndEmit(); if (!ok) return }
 
-function onFormSubmit(payload: { exchange: ExchangeCode; apiKey?: string; apiSecret?: string; passphrase?: string; remark?: string; readOnly: boolean; enabled: boolean }) {
+function onFormSubmit(payload: { exchange: ExchangeCode; apiKey?: string; apiSecret?: string; passphrase?: string; remark?: string; readOnly: boolean; isSandbox: boolean; enabled: boolean }) {
   submitLoading.value = true
   const isEdit = !!editRecord.value; const id = editRecord.value?.id
   const run = isEdit && id
-    ? exchangeAccountsApi.update(id, { ...(payload.apiKey && { apiKey: payload.apiKey }), ...(payload.apiSecret && { apiSecret: payload.apiSecret }), ...(payload.passphrase !== undefined && { passphrase: payload.passphrase }), remark: payload.remark, readOnly: payload.readOnly, enabled: payload.enabled } as UpdateExchangeAccountDto)
-    : exchangeAccountsApi.create({ exchange: payload.exchange, apiKey: payload.apiKey ?? '', apiSecret: payload.apiSecret ?? '', passphrase: payload.passphrase, remark: payload.remark, readOnly: payload.readOnly, enabled: payload.enabled } as CreateExchangeAccountDto)
+    ? exchangeAccountsApi.update(id, { ...(payload.apiKey && { apiKey: payload.apiKey }), ...(payload.apiSecret && { apiSecret: payload.apiSecret }), ...(payload.passphrase !== undefined && { passphrase: payload.passphrase }), remark: payload.remark, readOnly: payload.readOnly, isSandbox: payload.isSandbox, enabled: payload.enabled } as UpdateExchangeAccountDto)
+    : exchangeAccountsApi.create({ exchange: payload.exchange, apiKey: payload.apiKey ?? '', apiSecret: payload.apiSecret ?? '', passphrase: payload.passphrase, remark: payload.remark, readOnly: payload.readOnly, isSandbox: payload.isSandbox, enabled: payload.enabled } as CreateExchangeAccountDto)
   run.then(() => { ElMessage.success(isEdit ? '保存成功' : '添加成功'); dialogVisible.value = false; fetchList() })
     .catch((e: any) => ElMessage.error(e?.message ?? (isEdit ? '保存失败' : '添加失败')))
     .finally(() => { submitLoading.value = false })

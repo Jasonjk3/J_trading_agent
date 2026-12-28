@@ -59,6 +59,16 @@ async def get_backtest_by_id(
     return result.scalar_one_or_none()
 
 
+async def get_backtest_with_snapshot_by_id(
+    session: AsyncSession,
+    backtest_id: str,
+) -> Optional[BacktestTaskModel]:
+    """加载完整回测任务（含 progress_snapshot 断点），仅用于断点恢复启动。"""
+    query = select(BacktestTaskModel).where(BacktestTaskModel.id == backtest_id)
+    result = await session.execute(query)
+    return result.scalar_one_or_none()
+
+
 async def get_backtest_by_id_and_user(
     session: AsyncSession,
     backtest_id: str,
@@ -91,11 +101,15 @@ def _compact_progress_snapshot_columns(*, include_series: bool = True):
         snapshot["heartbeatAt"].as_string().label("snapshot_heartbeat_at"),
         snapshot["leaseExpiresAt"].as_string().label("snapshot_lease_expires_at"),
         snapshot["workerId"].as_string().label("snapshot_worker_id"),
+        snapshot[("checkpoint", "current_step")].as_integer().label("snapshot_checkpoint_step"),
         snapshot[("livePreview", "equity")].as_float().label("preview_equity"),
+        snapshot[("livePreview", "balance")].as_float().label("preview_balance"),
         snapshot[("livePreview", "cash")].as_float().label("preview_cash"),
         snapshot[("livePreview", "statistics")].label("preview_statistics"),
         snapshot[("livePreview", "openPositions")].label("preview_open_positions"),
         snapshot[("livePreview", "activeOrders")].label("preview_active_orders"),
+        snapshot[("livePreview", "lastAction")].label("preview_last_action"),
+        snapshot[("livePreview", "playbook")].label("preview_playbook"),
         snapshot[("livePreview", "decisionLogTotal")].as_integer().label("preview_decision_total"),
         snapshot[("livePreview", "decisionLogTruncated")].as_boolean().label("preview_decision_truncated"),
         func.json_length(
@@ -130,8 +144,13 @@ def _build_compact_progress_snapshot(row: Dict[str, Any]) -> Dict[str, Any]:
         if row.get(source) is not None
     }
 
+    if row.get("snapshot_checkpoint_step") is not None:
+        snapshot["hasCheckpoint"] = True
+        snapshot["checkpointStep"] = int(row["snapshot_checkpoint_step"])
+
     preview_keys = {
         "equity": "preview_equity",
+        "balance": "preview_balance",
         "cash": "preview_cash",
         "statistics": "preview_statistics",
         "equityCurve": "preview_equity_curve",
@@ -140,6 +159,8 @@ def _build_compact_progress_snapshot(row: Dict[str, Any]) -> Dict[str, Any]:
         "trades": "preview_trades",
         "openPositions": "preview_open_positions",
         "activeOrders": "preview_active_orders",
+        "lastAction": "preview_last_action",
+        "playbook": "preview_playbook",
         "decisionLogTruncated": "preview_decision_truncated",
     }
     preview = {
@@ -251,14 +272,33 @@ async def get_backtests(
     skip: int = 0,
     limit: int = 20
 ) -> List[BacktestTaskModel]:
-    """获取回测任务列表（仅加载列表展示所需列，避免 progress_snapshot 等大 JSON 参与排序）"""
+    """获取回测任务列表：两阶段 ID 延迟关联 + JSON 标量提取，彻底避免 MySQL sort_buffer 溢出(1038)。"""
     conditions = [BacktestTaskModel.user_id == user_id]
-    
+
     if status is not None:
         conditions.append(BacktestTaskModel.status == status)
-    
-    query = (
-        select(BacktestTaskModel)
+
+    # 阶段 1：仅按覆盖索引排序取主键 ID，严禁让 JSON/TEXT 大列进入 MySQL filesort 缓冲区
+    id_query = (
+        select(BacktestTaskModel.id)
+        .where(and_(*conditions))
+        .order_by(desc(BacktestTaskModel.created_at), desc(BacktestTaskModel.id))
+        .offset(skip)
+        .limit(limit)
+    )
+    page_ids = list((await session.execute(id_query)).scalars().all())
+    if not page_ids:
+        return []
+
+    # 阶段 2：按主键 IN 点查回表（无 ORDER BY），并仅在 DB 侧抽取列表页所需的 3 个统计标量
+    stats_col = BacktestTaskModel.result_statistics
+    detail_query = (
+        select(
+            BacktestTaskModel,
+            stats_col["totalReturn"].as_float().label("stat_total_return"),
+            stats_col["maxDrawdown"].as_float().label("stat_max_drawdown"),
+            stats_col["winRate"].as_float().label("stat_win_rate"),
+        )
         .options(
             load_only(
                 BacktestTaskModel.id,
@@ -272,19 +312,24 @@ async def get_backtests(
                 BacktestTaskModel.start_time,
                 BacktestTaskModel.end_time,
                 BacktestTaskModel.initial_capital,
-                BacktestTaskModel.result_statistics,
                 BacktestTaskModel.created_at,
                 BacktestTaskModel.completed_at,
             )
         )
-        .where(and_(*conditions))
-        .order_by(desc(BacktestTaskModel.created_at))
-        .offset(skip)
-        .limit(limit)
+        .where(BacktestTaskModel.id.in_(page_ids))
     )
-    
-    result = await session.execute(query)
-    return list(result.scalars().all())
+    rows = (await session.execute(detail_query)).all()
+    by_id: Dict[str, BacktestTaskModel] = {}
+    for row in rows:
+        bt: BacktestTaskModel = row[0]
+        bt._list_stats_summary = {
+            "totalReturn": row.stat_total_return,
+            "maxDrawdown": row.stat_max_drawdown,
+            "winRate": row.stat_win_rate,
+        }
+        by_id[bt.id] = bt
+
+    return [by_id[bid] for bid in page_ids if bid in by_id]
 
 
 async def count_backtests(
@@ -317,8 +362,8 @@ async def create_backtest(
     start_time: datetime,
     end_time: datetime,
     initial_capital: Decimal,
-    maker_fee: Decimal = Decimal('0.1'),
-    taker_fee: Decimal = Decimal('0.1'),
+    maker_fee: Decimal = Decimal('0.02'),
+    taker_fee: Decimal = Decimal('0.05'),
     slippage: Decimal = Decimal('0.05')
 ) -> BacktestTaskModel:
     """创建回测任务"""
@@ -511,6 +556,61 @@ async def renew_backtest_lease(session: AsyncSession, backtest_id: str) -> bool:
     return bool(result.rowcount)
 
 
+async def reset_backtest_for_resume(
+    session: AsyncSession,
+    backtest_id: str,
+    *,
+    preserve_snapshot: bool = True,
+) -> Optional[BacktestTaskModel]:
+    """将中断/失败/已取消的回测任务重置为 pending，准备恢复执行。"""
+    now = datetime.now()
+    # 无论是否带断点，先清理可能残留的权益明细，避免完成时重复写入
+    await session.execute(
+        BacktestEquityModel.__table__.delete().where(
+            BacktestEquityModel.backtest_id == backtest_id
+        )
+    )
+    values: Dict[str, Any] = {
+        "status": BacktestStatus.PENDING,
+        "error_message": None,
+        "completed_at": None,
+        "updated_at": now,
+    }
+    if not preserve_snapshot:
+        await session.execute(
+            BacktestTradeModel.__table__.delete().where(
+                BacktestTradeModel.backtest_id == backtest_id
+            )
+        )
+        await session.execute(
+            BacktestDecisionModel.__table__.delete().where(
+                BacktestDecisionModel.backtest_id == backtest_id
+            )
+        )
+        values["progress"] = 0
+        values["progress_snapshot"] = None
+
+    await session.execute(
+        BacktestTaskModel.__table__.update()
+        .where(BacktestTaskModel.id == backtest_id)
+        .values(**values)
+    )
+    session.expire_all()
+    return await get_backtest_by_id(session, backtest_id)
+
+
+async def delete_backtest_equity_records(
+    session: AsyncSession,
+    backtest_id: str,
+) -> None:
+    """清理指定回测任务的权益明细表，供完成前幂等写入。"""
+    await session.execute(
+        BacktestEquityModel.__table__.delete().where(
+            BacktestEquityModel.backtest_id == backtest_id
+        )
+    )
+
+
 async def delete_backtest(
     session: AsyncSession,
     backtest_id: str
@@ -553,21 +653,28 @@ async def get_backtest_trades(
     limit: Optional[int] = 1000,
     order: str = "asc",
 ) -> List[BacktestTradeModel]:
-    """获取回测交易记录列表；limit=None 表示不截断。"""
-    query = select(BacktestTradeModel).where(
-        BacktestTradeModel.backtest_id == backtest_id
-    )
+    """获取回测交易记录列表（两阶段 ID 延迟关联防排序内存溢出）；limit=None 表示不截断。"""
     ordering = (
         BacktestTradeModel.timestamp.desc()
         if str(order).lower() == "desc"
         else BacktestTradeModel.timestamp.asc()
     )
-    query = query.order_by(ordering, BacktestTradeModel.id).offset(skip)
+    id_query = (
+        select(BacktestTradeModel.id)
+        .where(BacktestTradeModel.backtest_id == backtest_id)
+        .order_by(ordering, BacktestTradeModel.id)
+        .offset(skip)
+    )
     if limit is not None:
-        query = query.limit(limit)
-    
-    result = await session.execute(query)
-    return list(result.scalars().all())
+        id_query = id_query.limit(limit)
+
+    page_ids = list((await session.execute(id_query)).scalars().all())
+    if not page_ids:
+        return []
+
+    rows_query = select(BacktestTradeModel).where(BacktestTradeModel.id.in_(page_ids))
+    by_id = {t.id: t for t in (await session.execute(rows_query)).scalars().all()}
+    return [by_id[tid] for tid in page_ids if tid in by_id]
 
 
 async def count_backtest_trades(
@@ -768,10 +875,25 @@ async def get_backtest_decisions(
     limit: Optional[int] = 5000,
     summary_only: bool = True,
 ) -> List[BacktestDecisionModel]:
-    """获取决策分页；列表默认排除 Prompt、原始响应和技术分析大字段。"""
-    query = select(BacktestDecisionModel).where(
-        BacktestDecisionModel.backtest_id == backtest_id
+    """获取决策分页（两阶段 ID 延迟关联防 MySQL 排序内存溢出）；列表默认排除 Prompt、原始响应和技术分析大字段。"""
+    id_query = (
+        select(BacktestDecisionModel.id)
+        .where(BacktestDecisionModel.backtest_id == backtest_id)
+        .order_by(
+            desc(BacktestDecisionModel.timestamp),
+            desc(BacktestDecisionModel.created_at),
+            desc(BacktestDecisionModel.id),
+        )
+        .offset(skip)
     )
+    if limit is not None:
+        id_query = id_query.limit(limit)
+
+    page_ids = list((await session.execute(id_query)).scalars().all())
+    if not page_ids:
+        return []
+
+    query = select(BacktestDecisionModel).where(BacktestDecisionModel.id.in_(page_ids))
     if summary_only:
         query = query.options(
             load_only(
@@ -786,15 +908,8 @@ async def get_backtest_decisions(
                 BacktestDecisionModel.execution_result,
             )
         )
-    query = query.order_by(
-        desc(BacktestDecisionModel.timestamp),
-        desc(BacktestDecisionModel.created_at),
-        desc(BacktestDecisionModel.id),
-    ).offset(skip)
-    if limit is not None:
-        query = query.limit(limit)
-    result = await session.execute(query)
-    return list(result.scalars().all())
+    by_id = {d.id: d for d in (await session.execute(query)).scalars().all()}
+    return [by_id[did] for did in page_ids if did in by_id]
 
 
 async def get_backtest_decision_by_id_and_user(

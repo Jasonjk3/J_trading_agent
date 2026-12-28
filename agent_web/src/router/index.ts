@@ -64,10 +64,15 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '数据监控' },
       },
       {
+        path: 'trading-accounts',
+        name: 'TradingAccounts',
+        component: () => import('@/views/tradingAccounts/TradingAccountsPage.vue'),
+        meta: { title: '交易账号管理' },
+      },
+      {
         path: 'positions',
         name: 'Positions',
-        component: () => import('@/views/positions/PositionListPage.vue'),
-        meta: { title: '持仓管理' },
+        redirect: { path: '/trading-accounts', query: { tab: 'positions' } },
       },
       {
         path: 'agents',
@@ -108,14 +113,37 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'orders',
         name: 'Orders',
-        component: () => import('@/views/orders/OrderListPage.vue'),
-        meta: { title: '交易记录' },
+        redirect: { path: '/trading-accounts', query: { tab: 'orders' } },
+      },
+      {
+        path: 'trade-trajectory',
+        name: 'TradeTrajectory',
+        component: () => import('@/views/tradeTrajectory/TradeTrajectoryPage.vue'),
+        meta: { title: '交易轨迹' },
+      },
+      {
+        path: 'opportunity-analysis',
+        name: 'OpportunityAnalysis',
+        component: () => import('@/views/opportunityAnalysis/OpportunityAnalysisPage.vue'),
+        meta: { title: '机会分析' },
       },
       {
         path: 'analytics',
         name: 'Analytics',
         component: () => import('@/views/analytics/AnalyticsPage.vue'),
         meta: { title: '收益分析' },
+      },
+      {
+        path: 'position-analysis',
+        name: 'PositionAnalysis',
+        component: () => import('@/views/positionAnalysis/PositionAnalysisPage.vue'),
+        meta: { title: '持仓分析' },
+      },
+      {
+        path: 'deep-research',
+        name: 'DeepResearch',
+        component: () => import('@/views/deepResearch/DeepResearchPage.vue'),
+        meta: { title: '深度研判' },
       },
       {
         path: 'technical-analysis/record/:recordId',

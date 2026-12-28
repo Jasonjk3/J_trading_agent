@@ -214,21 +214,34 @@ def test_same_session_requests_are_serialized(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_default_model_cannot_inherit_mutable_legacy_request_credentials(monkeypatch):
-    from core.llm.llm_factory import LLMFactory
+def test_default_model_comes_from_database_not_env(monkeypatch):
+    """未指定模型时必须走数据库默认模型，且不能继承 agent.llm 里的其它请求凭据。"""
+    from app.v1.services import managed_llm_service
+    from app.v1.services.agent_conversation_service import ConversationProviderError
+
     async def scenario():
         svc = service()
         safe = object()
-        seen = []
-        def create(**kwargs):
-            seen.append(kwargs)
-            return safe
-        monkeypatch.setattr(LLMFactory, "create_llm", create)
+        calls = []
+
+        async def fake_resolve_default_llm(session, temperature=0.7):
+            calls.append((session, temperature))
+            return safe, None, "默认模型"
+
+        monkeypatch.setattr(managed_llm_service, "resolve_default_llm", fake_resolve_default_llm)
+
         agent = IntelligentAssistantAgent()
         private = SimpleNamespace(api_key="another-users-private-key")
         agent.llm = private
-        result = await AgentConversationService._resolve_llm(svc, agent, None, None, "alice")
-        assert result is safe and agent.llm is private
-        assert seen[0]["api_key_env"] == agent.LLM_CONFIG["api_key_env"]
-        assert seen[0]["use_cache"] is False
+
+        db_session = object()
+        result = await AgentConversationService._resolve_llm(svc, agent, None, db_session, "alice")
+        assert result is safe
+        assert calls and calls[0][0] is db_session
+        # 不能复用（也不能污染）agent 上那个可能带私有凭据的实例
+        assert agent.llm is private
+
+        # 没有数据库会话时必须明确报错，而不是回退到本地默认模型
+        with pytest.raises(ConversationProviderError):
+            await AgentConversationService._resolve_llm(svc, agent, None, None, "alice")
     asyncio.run(scenario())

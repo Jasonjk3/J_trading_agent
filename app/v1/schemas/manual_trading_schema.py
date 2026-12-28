@@ -155,3 +155,18 @@ class CancelManualOrderResponse(BaseModel):
     clOrdId: Optional[str] = Field(None, description="自定义订单ID")
     sCode: Optional[str] = Field(None, description="结果码")
     sMsg: Optional[str] = Field(None, description="结果信息")
+
+
+class PlacePositionTpSlRequest(BaseModel):
+    """持仓策略止盈止损下单请求（OKX Algo Order）"""
+
+    accountId: str = Field(..., description="交易所账户ID")
+    positionId: Optional[str] = Field(None, description="持仓ID")
+    symbol: str = Field(..., description="产品ID，如 BTC-USDT-SWAP")
+    side: Literal["long", "short"] = Field(..., description="当前持仓方向：long/short")
+    ordType: Literal["conditional", "oco"] = Field("oco", description="策略委托类型：conditional/oco")
+    tpTriggerPx: Optional[float] = Field(None, gt=0, description="止盈触发价")
+    slTriggerPx: Optional[float] = Field(None, gt=0, description="止损触发价")
+    coveragePct: float = Field(100, ge=1, le=100, description="覆盖仓位比例（%）")
+    sz: float = Field(..., gt=0, description="策略委托数量")
+    tdMode: Optional[TradeMode] = Field(None, description="保证金模式，不传时自动读取持仓模式")

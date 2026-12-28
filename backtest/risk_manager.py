@@ -275,6 +275,20 @@ class RiskManager:
             return bar_open
         return trigger_price
 
+    @staticmethod
+    def _parse_utc_timestamp(raw: Any) -> Optional[datetime]:
+        if raw is None:
+            return None
+        if isinstance(raw, datetime):
+            return raw.replace(tzinfo=None)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                dt = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+                return dt.replace(tzinfo=None)
+            except ValueError:
+                return None
+        return None
+
     def check_intrabar_exit(self, position: Position, bar: Any) -> RiskCheckResult:
         """
         使用执行 K 线 high/low 检查止盈止损。
@@ -284,6 +298,7 @@ class RiskManager:
         """
         high = Decimal(str(bar.high))
         low = Decimal(str(bar.low))
+        close = Decimal(str(bar.close))
         plan = position.trade_plan if isinstance(position.trade_plan, dict) else {}
 
         stop_price: Optional[Decimal] = None
@@ -310,13 +325,23 @@ class RiskManager:
                 Decimal('1') + ratio if position.side == 'long' else Decimal('1') - ratio
             )
 
+        is_pending_fill_bar = False
+        if str(plan.get('entry_fill_origin') or '') == 'pending_order_fill':
+            entry_bar_ts = self._parse_utc_timestamp(plan.get('entry_bar_timestamp'))
+            bar_ts = self._parse_utc_timestamp(getattr(bar, 'timestamp', None))
+            if entry_bar_ts is not None and bar_ts is not None and entry_bar_ts == bar_ts:
+                is_pending_fill_bar = True
+
         stop_hit = bool(
             stop_price is not None
             and ((position.side == 'long' and low <= stop_price) or (position.side == 'short' and high >= stop_price))
         )
+        # 限价挂单在盘中成交的当根 K 线：保留保守硬止损检查，但禁止用可能发生在成交前的反向极值（high/low）触发同根止盈，仅允许用收盘价校验。
+        tp_long_px = close if is_pending_fill_bar else high
+        tp_short_px = close if is_pending_fill_bar else low
         take_hit = bool(
             take_price is not None
-            and ((position.side == 'long' and high >= take_price) or (position.side == 'short' and low <= take_price))
+            and ((position.side == 'long' and tp_long_px >= take_price) or (position.side == 'short' and tp_short_px <= take_price))
         )
 
         if stop_hit:
@@ -487,8 +512,8 @@ class RiskManager:
             ),
             max_order_amount=(
                 hard_policy.max_order_notional
-                if mode == 'trader'
-                else Decimal(str(config.get('maxOrderAmount', 1000)))
+                if mode == 'trader' and hard_policy.max_order_notional is not None
+                else Decimal(str(config.get('maxOrderAmount') or 100000000))
             ),
             price_deviation_upper=Decimal(str(config.get('priceDeviationUpper', 1))),
             price_deviation_lower=Decimal(str(config.get('priceDeviationLower', 1)))

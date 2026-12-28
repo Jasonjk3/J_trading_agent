@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 一键部署脚本（MySQL + 后端 + 前端 一起）
+# 一键部署脚本（后端 + 前端；MySQL / Redis 用已有实例）
 #
-#   bash deploy.sh init       # 1) 生成 deployment/.env.production 并自动填充随机密钥
-#   bash deploy.sh            # 2) 构建镜像 + 启动全部服务 + 等健康检查 + 建管理员
+#   bash deploy.sh init       # 1) 从 .env.example 生成根目录 .env，并填充随机密钥
+#   bash deploy.sh            # 2) 构建镜像 + 启动服务 + 等健康检查 + 建管理员
 #
 #   bash deploy.sh update     # 更新代码后重新构建部署（并清理旧镜像）
 #   bash deploy.sh admin      # 只创建/更新管理员账号
 #   bash deploy.sh ps         # 查看容器状态
 #   bash deploy.sh logs       # 跟踪后端日志
 #   bash deploy.sh backup     # 备份数据库到 ./backups/
-#   bash deploy.sh down       # 停止服务（保留数据卷）
+#   bash deploy.sh dbcheck    # 从容器内检测 MySQL 连接是否可用
+#   bash deploy.sh down       # 停止服务
 #   bash deploy.sh config     # 只校验配置，不启动
 #
 # 依赖：docker + docker compose v2
@@ -19,8 +20,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-ENV_FILE="${ENV_FILE:-deployment/.env.production}"
-ENV_TEMPLATE="deployment/.env.production.example"
+ENV_FILE="${ENV_FILE:-.env}"
+ENV_TEMPLATE=".env.example"
 BACKEND_CONTAINER="agent-trading-backend"
 
 info()  { printf '\033[36m[deploy]\033[0m %s\n' "$*"; }
@@ -43,7 +44,7 @@ fi
 compose() { "${DC[@]}" --env-file "$ENV_FILE" "$@"; }
 
 read_env() {
-    # 读取 .env.production 中某个键的值（同键取最后一条）
+    # 读取 .env 中某个键的值（同键取最后一条）
     local key="$1" default="${2:-}" value
     value="$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
     printf '%s' "${value:-$default}"
@@ -70,17 +71,31 @@ rand_str() {
 
 require_env() {
     if [ ! -f "$ENV_FILE" ]; then
-        warn "未找到 $ENV_FILE"
+        warn "未找到 $ENV_FILE（仓库根目录的 .env 是唯一配置文件）"
         if [ -f "deployment/.env" ]; then
-            warn "但检测到历史文件 deployment/.env：它是旧项目的配置（含真实密钥），不能用于本次部署"
+            warn "检测到历史遗留的 deployment/.env：它是旧项目的配置，本次部署不读取，可以删掉"
         fi
-        warn "请先执行：bash deploy.sh init   （自动生成并填充随机密钥）"
+        warn "请先执行：bash deploy.sh init   （从 .env.example 生成 .env 并填充随机密钥）"
         exit 1
     fi
     chmod 600 "$ENV_FILE" 2>/dev/null || true
     if grep -q '请替换' "$ENV_FILE"; then
         fail "$ENV_FILE 中还有未替换的占位值（搜索“请替换”），或先执行：bash deploy.sh init"
     fi
+
+    # 本编排不含 MySQL 容器，检查数据库地址是否写成了容器名/回环地址
+    local db_host
+    db_host="$(read_env MYSQL_HOST)"
+    case "$db_host" in
+        "" | mysql)
+            warn "MYSQL_HOST=${db_host:-空}，但本编排已不包含 MySQL 容器"
+            warn "请改成已有 MySQL 的地址：同机 host.docker.internal，RDS 填内网地址"
+            ;;
+        127.0.0.1 | localhost)
+            warn "MYSQL_HOST=$db_host 指向容器自身，连不到宿主机上的 MySQL"
+            warn "同机部署请改成 host.docker.internal"
+            ;;
+    esac
 }
 
 # --------------------------------------------------------------- 子命令 ------
@@ -95,7 +110,7 @@ cmd_init() {
     chmod 600 "$ENV_FILE" 2>/dev/null || true
 
     local key current
-    for key in SECRET_KEY MYSQL_PASSWORD MYSQL_ROOT_PASSWORD; do
+    for key in SECRET_KEY MYSQL_PASSWORD; do
         current="$(read_env "$key")"
         case "$current" in
             "" | *请替换*)
@@ -108,11 +123,17 @@ cmd_init() {
         esac
     done
 
-    # 数据库地址必须是 compose 服务名
-    if [ "$(read_env MYSQL_HOST)" != "mysql" ]; then
-        set_env MYSQL_HOST mysql
-        info "MYSQL_HOST 已设为 mysql（容器内通过服务名连库）"
-    fi
+    # 数据库地址：本编排不含 MySQL 容器，必须是已有实例的地址
+    case "$(read_env MYSQL_HOST)" in
+        "" | mysql | 127.0.0.1 | localhost)
+            set_env MYSQL_HOST host.docker.internal
+            info "MYSQL_HOST 已设为 host.docker.internal（容器访问宿主机）"
+            info "  若 MySQL 在 RDS / 其他机器，请改成对应内网地址"
+            ;;
+        *)
+            info "MYSQL_HOST=$(read_env MYSQL_HOST)（保持不变）"
+            ;;
+    esac
 
     echo
     info "配置就绪：$ENV_FILE"
@@ -142,6 +163,18 @@ cmd_config() {
 cmd_up() {
     local prune="${1:-no}"
     require_env
+
+    # 实盘开关的显式提醒：这两项同时满足就会对真实账户下单
+    if [ "$(read_env ENABLE_LIVE_TRADING_SCHEDULER)" = "true" ] &&
+        [ "$(read_env TRADING_SANDBOX_MODE)" = "false" ]; then
+        warn "================================================================"
+        warn " ENABLE_LIVE_TRADING_SCHEDULER=true 且 TRADING_SANDBOX_MODE=false"
+        warn " 后端启动后会按运行中的策略对真实 OKX 账户下单，5 秒后继续 ..."
+        warn " 如需先演练：把这两项改成 false / true"
+        warn "================================================================"
+        sleep 5
+    fi
+
     cmd_config
 
     info "配置文件：$ENV_FILE"
@@ -209,12 +242,74 @@ cmd_admin() {
 cmd_backup() {
     require_env
     mkdir -p backups
-    local file="backups/mysql-$(date +%Y%m%d-%H%M%S).sql.gz"
-    info "备份数据库 -> $file"
-    compose exec -T mysql sh -c \
-        'exec mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --routines --databases "$MYSQL_DATABASE"' \
-        | gzip >"$file"
+    local file host port user pass db dump_host
+    file="backups/mysql-$(date +%Y%m%d-%H%M%S).sql.gz"
+    host="$(read_env MYSQL_HOST)"
+    port="$(read_env MYSQL_PORT 3306)"
+    user="$(read_env MYSQL_USERNAME)"
+    pass="$(read_env MYSQL_PASSWORD)"
+    db="$(read_env MYSQL_DB)"
+
+    info "备份 $db @ $host:$port -> $file"
+    if command -v mysqldump >/dev/null 2>&1; then
+        # 宿主机上执行：host.docker.internal 这个域名只有容器内能解析
+        dump_host="$host"
+        [ "$host" = "host.docker.internal" ] && dump_host="127.0.0.1"
+        MYSQL_PWD="$pass" mysqldump -h"$dump_host" -P"$port" -u"$user" \
+            --single-transaction --routines --databases "$db" | gzip >"$file"
+    else
+        warn "宿主机没有 mysqldump，改用一次性 mysql:8.0 容器（首次会拉取镜像约 600MB）"
+        docker run --rm --add-host=host.docker.internal:host-gateway \
+            -e MYSQL_PWD="$pass" mysql:8.0 \
+            mysqldump -h"$host" -P"$port" -u"$user" \
+            --single-transaction --routines --databases "$db" | gzip >"$file"
+    fi
     info "完成：$(du -h "$file" | cut -f1)"
+}
+
+cmd_dbcheck() {
+    require_env
+    info "从 backend 容器测试 MySQL 连接 ..."
+    compose exec -T backend python - <<'PY'
+import os
+import sys
+
+try:
+    import pymysql
+except ImportError:
+    sys.exit("[dbcheck] 容器内缺少 pymysql")
+
+host = os.environ.get("MYSQL_HOST", "")
+port = int(os.environ.get("MYSQL_PORT") or 3306)
+user = os.environ.get("MYSQL_USERNAME", "")
+password = os.environ.get("MYSQL_PASSWORD", "")
+database = os.environ.get("MYSQL_DB", "")
+
+print(f"[dbcheck] 目标：{user}@{host}:{port}/{database}")
+try:
+    conn = pymysql.connect(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+        connect_timeout=5,
+        charset="utf8mb4",
+    )
+except Exception as exc:  # noqa: BLE001
+    sys.exit(f"[dbcheck] 连接失败：{type(exc).__name__}: {exc}")
+
+try:
+    with conn.cursor() as cur:
+        cur.execute("SHOW TABLES")
+        tables = [row[0] for row in cur.fetchall()]
+finally:
+    conn.close()
+
+print(f"[dbcheck] 连接成功，库内现有 {len(tables)} 张表")
+if not tables:
+    print("[dbcheck] 提示：库是空的；确认 INIT_DB=true 后重启后端会自动建表")
+PY
 }
 
 # --------------------------------------------------------------- 分派 --------
@@ -227,6 +322,7 @@ case "${1:-up}" in
     logs)    require_env; compose logs -f --tail=200 backend ;;
     down)    require_env; compose down ;;
     backup)  cmd_backup ;;
+    dbcheck) cmd_dbcheck ;;
     config)  cmd_config ;;
     *)       sed -n '2,20p' "$0"; exit 1 ;;
 esac

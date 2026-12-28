@@ -51,54 +51,14 @@ async def _build_llm_from_managed_model(
     llm_model_id: int,
     temperature: float,
 ) -> Tuple[Optional[BaseLLM], Optional[str], Optional[str]]:
-    """
-    根据模型管理记录构造 LLM。
+    """统一委托给 managed_llm_service 构造 LLM，保证思考参数与兼容策略一致。"""
+    from app.v1.services.managed_llm_service import build_llm_from_managed_model
 
-    Returns:
-        (llm, error_message, model_display_name)
-    """
-    model = await get_model_by_id(session, llm_model_id)
-    if not model:
-        return None, f"未找到模型 id={llm_model_id}", None
-    if not model.api_config_id:
-        return None, "模型未绑定 API 配置", None
-    cfg = await get_api_config_by_id(session, model.api_config_id)
-    if not cfg or not (cfg.api_key or "").strip():
-        return None, "API 配置缺失或 Key 为空", None
-
-    api_type = _map_api_type(cfg.api_type)
-    extra_headers = dict(cfg.extra_headers) if cfg.extra_headers else None
-    extra_body: Dict[str, Any] = {}
-    if cfg.extra_params:
-        extra_body.update(dict(cfg.extra_params))
-    if model.custom_params:
-        extra_body.update(dict(model.custom_params))
-    if extra_body and api_type in (ApiType.OPENAI, ApiType.DEEPSEEK):
-        logger.debug("模型含 extra 参数，技术分析改用 generic 客户端")
-        api_type = ApiType.GENERIC
-
-    display_name = (model.name or "").strip() or model.model_id
-    output_tokens = getattr(model, "max_output_tokens", None) or model.max_tokens or 4096
-    logger.info(
-        "技术分析 LLM 追踪: "
-        f"llm_model_id={llm_model_id}, model={model.model_id}, "
-        f"display_name={display_name}, api_type={api_type}, api_url={cfg.api_url or 'default'}"
-    )
-
-    llm = LLMFactory.create_llm_direct(
-        model_name=model.model_id,
-        api_key=cfg.api_key.strip(),
-        api_type=api_type,
-        api_url=cfg.api_url,
+    return await build_llm_from_managed_model(
+        session,
+        llm_model_id,
         temperature=float(temperature),
-        max_tokens=output_tokens,
-        use_max_completion_tokens=bool(model.use_max_completion_tokens),
-        extra_headers=extra_headers,
-        extra_body=extra_body if extra_body else None,
     )
-    if not llm:
-        return None, "LLMFactory 创建失败", None
-    return llm, None, display_name
 
 
 class TechnicalAnalysisService:

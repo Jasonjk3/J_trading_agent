@@ -11,7 +11,10 @@ from loguru import logger as runtime_logger
 
 from core.llm.base.base_llm import (
     BaseLLM,
+    ChatCompletionResult,
     chat_completion_diagnostics,
+    extract_chat_completion_content,
+    record_chat_completion_diagnostics,
     retry_with_backoff,
 )
 from core.llm.openai_compatible_url import normalize_chat_completions_url
@@ -175,12 +178,15 @@ class DeepSeekLLM(BaseLLM):
                 )
                 
                 raise ValueError(error_msg)
-            runtime_logger.info(
-                "DeepSeekLLM 响应诊断: {}",
-                chat_completion_diagnostics(response_data, data),
-            )
+            diag = chat_completion_diagnostics(response_data, data)
+            runtime_logger.info("DeepSeekLLM 响应诊断: {}", diag)
             if "choices" in response_data and len(response_data["choices"]) > 0:
-                content = response_data["choices"][0]["message"]["content"]
+                content, reasoning = extract_chat_completion_content(response_data)
+                record_chat_completion_diagnostics(
+                    self,
+                    diag,
+                    reasoning_fallback=reasoning if not content.strip() else None,
+                )
                 
                 # 提取 usage 信息并记录追踪
                 usage = response_data.get("usage", {})
@@ -213,6 +219,44 @@ class DeepSeekLLM(BaseLLM):
             
             raise
     
+    def chat_complete(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        stop: Optional[List[str]] = None,
+        **kwargs: Any,
+    ) -> ChatCompletionResult:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+        data: Dict[str, Any] = {
+            "model": self.model_name,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        if stop:
+            data["stop"] = stop
+        if tools:
+            data["tools"] = tools
+            if tool_choice is not None:
+                data["tool_choice"] = tool_choice
+        if response_format:
+            data["response_format"] = response_format
+
+        post_url = normalize_chat_completions_url(self.api_url)
+        prompt_summary = str(messages[-1].get("content") or "") if messages else ""
+        return self._post_chat_completions(
+            post_url=post_url,
+            headers=headers,
+            payload=data,
+            prompt_for_tracking=prompt_summary[:4000],
+        )
+
     @property
     def _identifying_params(self) -> Mapping[str, Any]:
         """获取识别参数"""

@@ -6,11 +6,11 @@
 # @Desc:
 from typing import List, Dict
 
-from lib.okx.okx_base import OkxBase
+from lib.okx.okx_base import OkxBase, OkxTransportError
 
 
 class ApiService(OkxBase):
-    def __init__(self, API_KEY, SECRET_KEY, PASSPHRASE, IS_SANDBOX=False, proxy=None):
+    def __init__(self, API_KEY="", SECRET_KEY="", PASSPHRASE="", IS_SANDBOX=False, proxy=None):
         super().__init__(API_KEY, SECRET_KEY, PASSPHRASE, IS_SANDBOX, proxy)
 
     async def get_kline_data(self, symbol: str, interval: str, limit: int = 100) -> List[Dict]:
@@ -342,7 +342,16 @@ class ApiService(OkxBase):
             raise Exception(f"获取平台24小时总成交量失败: {str(e)}")
 
     # ==================== 账户相关API ====================
-    
+
+    async def get_account_config(self) -> Dict:
+        """获取账户配置（包含持仓模式 posMode: long_short_mode / net_mode 等）"""
+        path = "/account/config"
+        try:
+            response = await self._request("GET", path)
+            return response.get("data", [{}])[0]
+        except Exception as e:
+            raise Exception(f"获取账户配置失败: {str(e)}")
+
     async def get_account_balance(self, ccy: str = None) -> List[Dict]:
         """获取账户余额
 
@@ -366,7 +375,6 @@ class ApiService(OkxBase):
 
         try:
             response = await self._request("GET", path, params=params)
-            print('请求成功')
             return response.get("data", [])
         except Exception as e:
             raise Exception(f"获取账户余额失败: {str(e)}")
@@ -517,7 +525,8 @@ class ApiService(OkxBase):
                          tp_trigger_px_type: str = None, tp_ord_px: str = None,
                          sl_trigger_px: str = None, sl_trigger_px_type: str = None,
                          sl_ord_px: str = None, tp_trigger_px_sl_trigger_px: str = None,
-                         tp_trigger_px_sl_trigger_px_type: str = None) -> Dict:
+                         tp_trigger_px_sl_trigger_px_type: str = None,
+                         attach_algo_ords: List[Dict] = None) -> Dict:
         """下单
         
         Args:
@@ -612,10 +621,14 @@ class ApiService(OkxBase):
             data["tpTriggerPxSlTriggerPx"] = tp_trigger_px_sl_trigger_px
         if tp_trigger_px_sl_trigger_px_type:
             data["tpTriggerPxSlTriggerPxType"] = tp_trigger_px_sl_trigger_px_type
+        if attach_algo_ords:
+            data["attachAlgoOrds"] = attach_algo_ords
 
         try:
             response = await self._request("POST", path, data=data)
             return response.get("data", [{}])[0]
+        except OkxTransportError:
+            raise
         except Exception as e:
             raise Exception(f"下单失败: {str(e)}")
 
@@ -1031,7 +1044,9 @@ class ApiService(OkxBase):
                               px_side: str = None, px_var: str = None, px_spread: str = None,
                               sz_limit: str = None, px_limit: str = None, time_interval: str = None,
                               tp_trigger_px_sl_trigger_px: str = None,
-                              tp_trigger_px_sl_trigger_px_type: str = None) -> Dict:
+                              tp_trigger_px_sl_trigger_px_type: str = None,
+                              algo_cl_ord_id: str = None,
+                              cxl_on_close_pos: bool = None) -> Dict:
         """下单（止盈止损、移动止盈、冰山委托、时间加权委托）
         
         Args:
@@ -1127,12 +1142,31 @@ class ApiService(OkxBase):
             data["tpTriggerPxSlTriggerPx"] = tp_trigger_px_sl_trigger_px
         if tp_trigger_px_sl_trigger_px_type:
             data["tpTriggerPxSlTriggerPxType"] = tp_trigger_px_sl_trigger_px_type
+        if algo_cl_ord_id:
+            data["algoClOrdId"] = algo_cl_ord_id
+        if cxl_on_close_pos is not None:
+            data["cxlOnClosePos"] = bool(cxl_on_close_pos)
 
         try:
             response = await self._request("POST", path, data=data)
             return response.get("data", [{}])[0]
+        except OkxTransportError:
+            raise
         except Exception as e:
             raise Exception(f"下止盈止损单失败: {str(e)}")
+
+    async def cancel_algo_orders(self, items: List[Dict]) -> List[Dict]:
+        """批量撤销策略委托订单（OKX /trade/cancel-algos 要求请求体为 JSON 数组）。"""
+        if not items:
+            return []
+        path = "/trade/cancel-algos"
+        try:
+            response = await self._request("POST", path, data=items)
+            return response.get("data", [])
+        except OkxTransportError:
+            raise
+        except Exception as e:
+            raise Exception(f"批量撤销策略委托订单失败: {str(e)}")
 
     async def cancel_algo_order(self, inst_id: str, algo_id: str = None, 
                                cl_ord_id: str = None) -> Dict:
@@ -1141,24 +1175,26 @@ class ApiService(OkxBase):
         Args:
             inst_id: 产品ID，如 BTC-USDT-SWAP
             algo_id: 策略委托订单ID，algo_id和cl_ord_id必须传一个
-            cl_ord_id: 客户自定义订单ID，algo_id和cl_ord_id必须传一个
+            cl_ord_id: 客户自定义订单ID（algoClOrdId），algo_id和cl_ord_id必须传一个
             
         Returns:
             Dict: 撤单结果
         """
         path = "/trade/cancel-algos"
-        data = {"instId": inst_id}
+        item = {"instId": inst_id}
         
         if algo_id:
-            data["algoId"] = algo_id
+            item["algoId"] = algo_id
         elif cl_ord_id:
-            data["clOrdId"] = cl_ord_id
+            item["algoClOrdId"] = cl_ord_id
         else:
             raise ValueError("algo_id和cl_ord_id必须传一个")
 
         try:
-            response = await self._request("POST", path, data=data)
+            response = await self._request("POST", path, data=[item])
             return response.get("data", [{}])[0]
+        except OkxTransportError:
+            raise
         except Exception as e:
             raise Exception(f"撤销策略委托订单失败: {str(e)}")
 

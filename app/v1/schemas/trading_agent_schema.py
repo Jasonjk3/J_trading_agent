@@ -5,7 +5,7 @@
 """
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from models.inner_models.trading_agent_model import (
     TradingAgentStatus,
@@ -53,7 +53,277 @@ class TraderConfigSchema(BaseModel):
     maxToolCallsPerTurn: int = Field(default=6, ge=0, le=20)
     maxOrderRevisionsPerTurn: int = Field(default=1, ge=0, le=3)
     turnTimeoutSeconds: int = Field(default=60, ge=5, le=300)
+    cioReplanTimeoutSeconds: int = Field(
+        default=210,
+        ge=30,
+        le=300,
+        description="CIO 制定/重估作战计划表的单次 LLM 调用超时时间（秒），默认 210 秒，避免深度思考模型撰写战略研报时提前超时回退",
+    )
     defaultReviewIntervalMinutes: int = Field(default=15, ge=1, le=1440)
+    requireExplicitConfirm: bool = Field(
+        default=False,
+        description="为 false 时 RiskKernel 原样批准的提案直接自动提交；为 true 时始终二次询问模型确认",
+    )
+    enableWakeupGate: bool = Field(
+        default=True,
+        description="是否启用事件驱动零 Token 预筛选网关（空仓横盘低波时跳过 LLM 调用，显著省流）",
+    )
+    wakeupMinAtrRatio: float = Field(
+        default=0.4,
+        ge=0.05,
+        le=5.0,
+        description="空仓时触发 LLM 唤醒的最小波动倍数（相对 ATR14，默认 0.4）",
+    )
+    wakeupMinPriceChangePct: float = Field(
+        default=0.5,
+        ge=0.05,
+        le=20.0,
+        description="无 ATR 时的最小价格涨跌幅唤醒阈值(%)，默认 0.5%",
+    )
+    wakeupHeartbeatMinutes: int = Field(
+        default=120,
+        ge=15,
+        le=1440,
+        description="即使持续横盘也保底唤醒一次 LLM 的心跳间隔(分钟)，默认 120 分钟",
+    )
+    defaultOhlcvLimit: int = Field(
+        default=30,
+        ge=10,
+        le=200,
+        description="get_ohlcv 工具默认返回 K 线根数（越小越省 Token，默认 30）",
+    )
+    usePlaybook: bool = Field(
+        default=True,
+        description="是否启用计划驱动 CIO 作战计划模式（制定长短期计划表 + 零 Token 守望执行 + 自动复盘）",
+    )
+    tacticalReviewMode: Literal["interval", "fixed_times"] = Field(
+        default="fixed_times",
+        description="短期战术复核方式：fixed_times=每日固定时刻对齐 1D/12H 收线（默认 08:05 / 20:05 BJT）；interval=固定间隔小时",
+    )
+    tacticalReviewHours: int = Field(
+        default=12,
+        ge=1,
+        le=168,
+        description="短期战术计划表定时复核间隔(小时)，默认 12 小时，可与长期战略拆分以节省 Token",
+    )
+    tacticalReviewTimes: List[str] = Field(
+        default_factory=lambda: ["08:05", "20:05"],
+        description="每日固定战术复核时刻列表（HH:MM 格式，默认 08:05 / 20:05 对齐日线与 12H 收盘后 5 分钟）",
+    )
+    tacticalReviewTimezoneOffsetHours: int = Field(
+        default=8,
+        ge=-12,
+        le=14,
+        description="每日固定复核时刻的时区偏移小时（默认 +8 北京时间）",
+    )
+    strategicReviewDays: int = Field(
+        default=7,
+        ge=1,
+        le=60,
+        description="长期战略方向复核间隔(天)，默认 7 天",
+    )
+    enableWebNewsForPlaybook: bool = Field(
+        default=True,
+        description="CIO 制定/修订作战计划前是否从「消息面分析」模块异步读取已落库的最新资讯与宏观财经日历（默认开启，零外部网络阻塞）",
+    )
+    enableMacroCalendarGuard: bool = Field(
+        default=True,
+        description="是否启用高危宏观事件（非农/CPI/PCE/FOMC）联动：数据前自动复核预挂单避险 + 数据公布后自动触发战术重估",
+    )
+    macroPreEventReviewMinutes: int = Field(
+        default=30,
+        ge=5,
+        le=180,
+        description="高危宏观数据公布前多少分钟自动唤醒 AI 复核当前预挂限价单是否撤单避险（默认 30 分钟）",
+    )
+    macroPostEventReplanMinutes: int = Field(
+        default=15,
+        ge=5,
+        le=90,
+        description="高危宏观数据公布后多少分钟自动触发一次战术重估以消化公布值与新趋势（默认 15 分钟）",
+    )
+    enableVolatilityShockWakeup: bool = Field(
+        default=True,
+        description="是否启用 7x24h 零 Token 异常波动紧急唤醒（突发大涨大跌打破低频定时静默立即重估）",
+    )
+    volatilityShockAtrMultiplier: float = Field(
+        default=2.8,
+        ge=1.5,
+        le=10.0,
+        description="异常波动唤醒的 ATR 倍数阈值（单根/实时位移 >= N×ATR，默认 2.8）",
+    )
+    volatilityShockMinMovePct: float = Field(
+        default=3.0,
+        ge=0.8,
+        le=25.0,
+        description="异常波动唤醒的最小绝对涨跌幅阈值(%)，默认 3.0%；在仓静守期需达 1.5 倍极端黑天鹅阈值才打破静守",
+    )
+    volatilityShockCooldownMinutes: int = Field(
+        default=60,
+        ge=10,
+        le=720,
+        description="异常波动紧急唤醒后的冷却防抖分钟数（默认 60 分钟）",
+    )
+    entryExecutionStyle: Literal["resting_limit", "watcher_confirm"] = Field(
+        default="watcher_confirm",
+        description="入场执行方式：watcher_confirm=本地零Token守望触价后AI终审（默认）；resting_limit=左侧预挂限价单",
+    )
+    postConfirmOrderStyle: Literal["market", "maker_pullback"] = Field(
+        default="maker_pullback",
+        description="入场终审通过后的下单微观执行方式：maker_pullback=在确认K线回撤35%-50%处挂短效Maker限价单（省手续费、防追高）；market=立即市价吃单",
+    )
+    postConfirmPullbackRatio: float = Field(
+        default=0.4,
+        ge=0.1,
+        le=0.65,
+        description="确认后 Maker 回抽限价单的 K 线实体回撤比例（默认 0.40，即 40%）",
+    )
+    postConfirmLimitExpireMinutes: int = Field(
+        default=45,
+        ge=5,
+        le=240,
+        description="确认后短效 Maker 回抽限价单的有效期（分钟，默认 45 分钟即 3 根 15m K 线，超时自动撤单）",
+    )
+    usePostOnlyForPullback: bool = Field(
+        default=True,
+        description="确认后回抽限价单是否使用 OKX post_only（只做 Maker，绝不吃单付 Taker 费）",
+    )
+    freezeTacticalReplanInPosition: bool = Field(
+        default=True,
+        description="当所有标的均处于持仓静守期且已挂交易所保护单时，冻结常规周期性战术重估，交由交易所 OCO 安静执行",
+    )
+    requireCandleCloseForPositionGuard: bool = Field(
+        default=True,
+        description="TP1 达成前，持仓防守哨兵（position_guard）必须经 1H/4H 已收盘实体击穿确认才允许触发或主动离场，严禁盘中毛刺恐慌市价割肉",
+    )
+    enableChartVision: bool = Field(
+        default=False,
+        description="是否渲染 K 线图片传给多模态模型看图；默认关闭（直接用精确数值摘要更快更稳、零大图开销）",
+    )
+    autoLearnLessons: bool = Field(
+        default=False,
+        description="平仓复盘后是否允许 AI 自动增删改经验纪律库；默认关闭（仅生成复盘报告供人工查阅，避免幻觉自责规则污染策略）",
+    )
+    preFillAlertDistancePct: float = Field(
+        default=0.6,
+        ge=0.1,
+        le=5.0,
+        description="价格逼近预挂限价单多少百分比内时唤醒 AI 复核是否撤单/改价（默认 0.6%）",
+    )
+    preFillReviewCooldownMinutes: int = Field(
+        default=20,
+        ge=5,
+        le=240,
+        description="同一预挂单接近预警复核冷却时间（分钟），默认 20 分钟防止重复消耗 Token",
+    )
+    watcherPollSeconds: int = Field(
+        default=60,
+        ge=30,
+        le=300,
+        description="实盘零 Token 计划守望器轮询间隔(秒)，默认 60 秒（1 分钟）",
+    )
+    defaultTp1CloseRatio: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.0,
+        description="触达 TP1 时的默认减仓比例（0-1），默认 0.5（减半仓）",
+    )
+    moveSlToBreakevenOnTp1: bool = Field(
+        default=True,
+        description="触达 TP1 减仓后是否自动将剩余仓位止损移至成本保本价（含手续费缓冲）",
+    )
+    maxLessons: int = Field(
+        default=20,
+        ge=5,
+        le=50,
+        description="AI 长期经验纪律库容量上限（默认 20 条，防 Prompt 膨胀）",
+    )
+    playbookAuthorMode: Literal["auto", "manual_locked"] = Field(
+        default="auto",
+        description="主计划表主权模式：auto=主脑模型自动巡航规划，manual_locked=人工主计划锁定（屏蔽常规自动重规划，仅运行执行核验与证伪熔断）",
+    )
+    sniperMode: bool = Field(
+        default=True,
+        description="极简 4H+ 波段狙击模式（默认开启）：单主脑输出狙击卡后由三维公式自动算仓并直挂交易所原生限价/突破委托+OCO，跳过盘中 AI 入场终审/预挂单复核/持仓复核与自动八股文复盘",
+    )
+    baseRiskPerTradePct: float = Field(
+        default=2.0,
+        gt=0.1,
+        le=15.0,
+        description="单笔基准止损风险占权益比(%)；狙击模式按 R_final = R_base × M_共振 × M_阶段 自动缩放",
+    )
+    manualLockBreachPolicy: Literal["alert_and_pause", "auto_handover_planner"] = Field(
+        default="alert_and_pause",
+        description="人工锁定主计划触发战略证伪线或极端黑天鹅时的处置策略：alert_and_pause=撤单暂停并告警，auto_handover_planner=自动解锁移交主脑模型重规划",
+    )
+
+    @field_validator("tacticalReviewTimes", mode="before")
+    @classmethod
+    def _normalize_review_times(cls, v: Any) -> List[str]:
+        import re
+
+        if v is None:
+            return ["08:05", "20:05"]
+        if isinstance(v, str):
+            raw_list = [x.strip() for x in re.split(r"[,，\s]+", v) if x.strip()]
+        elif isinstance(v, list):
+            raw_list = list(v)
+        else:
+            return ["08:05", "20:05"]
+        seen = set()
+        parsed = []
+        for item in raw_list:
+            m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", str(item or "").strip())
+            if not m:
+                continue
+            hh, mm = int(m.group(1)), int(m.group(2))
+            label = f"{hh:02d}:{mm:02d}"
+            if label not in seen:
+                seen.add(label)
+                parsed.append((hh, mm, label))
+        parsed.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in parsed[:12]] or ["08:05", "20:05"]
+
+
+class HardRiskPolicySchema(BaseModel):
+    """不可由交易员绕过的账户、仓位、损失和订单硬约束。"""
+
+    allowedSymbols: Optional[List[str]] = Field(default=None, description="授权交易对白名单")
+    allowedDirections: Optional[List[Literal["long", "short"]]] = Field(
+        default=None, description="授权持仓方向"
+    )
+    minOrderNotionalUSDT: Optional[float] = Field(default=None, ge=1.0, description="单笔最小名义金额(USDT)")
+    maxOrderNotionalUSDT: Optional[float] = Field(default=None, ge=1.0, description="单笔最大名义金额(USDT)")
+    maxOrderMarginUSDT: Optional[float] = Field(default=None, ge=1.0, description="单笔最大保证金(USDT)")
+    maxMarginUsagePct: Optional[float] = Field(default=None, ge=1.0, le=100.0, description="最大保证金使用率(%)")
+    maxSymbolExposurePct: Optional[float] = Field(default=None, ge=1.0, le=10000.0, description="单标的最大名义敞口(%)")
+    maxGrossExposurePct: Optional[float] = Field(default=None, ge=1.0, le=10000.0, description="组合最大总敞口(%)")
+    maxRiskPerTradePct: Optional[float] = Field(default=None, gt=0.0, le=50.0, description="单笔最大止损风险占权益比(%)")
+    maxPortfolioRiskPct: Optional[float] = Field(default=None, gt=0.0, le=100.0, description="组合最大总止损风险占权益比(%)")
+    maxDrawdownPct: Optional[float] = Field(default=None, gt=0.0, le=100.0, description="账户最大回撤熔断阈值(%)")
+    maxLeverage: Optional[float] = Field(default=None, ge=1.0, le=125.0, description="最大杠杆硬上限")
+    requireProtectiveStop: bool = Field(default=True, description="新增/加仓是否强制要求保护性止损")
+    killSwitch: bool = Field(default=False, description="紧急熔断开关：开启后禁止所有交易下单")
+    version: Optional[str] = Field(default="hard-risk-v1")
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "HardRiskPolicySchema":
+        if (
+            self.minOrderNotionalUSDT is not None
+            and self.maxOrderNotionalUSDT is not None
+            and self.minOrderNotionalUSDT > self.maxOrderNotionalUSDT
+        ):
+            raise ValueError("hardRiskPolicy.minOrderNotionalUSDT 不能大于 maxOrderNotionalUSDT")
+        if (
+            self.maxRiskPerTradePct is not None
+            and self.maxPortfolioRiskPct is not None
+            and self.maxRiskPerTradePct > self.maxPortfolioRiskPct
+        ):
+            raise ValueError("hardRiskPolicy.maxRiskPerTradePct 不能大于 maxPortfolioRiskPct")
+        return self
+
+    class Config:
+        extra = "ignore"
 
 
 class TargetProfitConfig(BaseModel):
@@ -118,9 +388,10 @@ class StrategyConfigSchema(BaseModel):
         ge=1.0,
         description="单笔最小交易金额(USDT)"
     )
-    maxOrderAmount: float = Field(
-        default=1000.0, 
-        description="单笔最大保证金(USDT)；订单名义价值可按 RiskKernel 批准杠杆放大"
+    maxOrderAmount: Optional[float] = Field(
+        default=None,
+        gt=0,
+        description="（已可选/兼容字段）单笔最大保证金(USDT)；不填时不限制单笔上限，由总保证金占用与杠杆控制",
     )
     pendingOrderMaxBars: int = Field(
         default=6,
@@ -156,12 +427,16 @@ class StrategyConfigSchema(BaseModel):
         description="模型选择 reduce_long/reduce_short 时，单次减少当前仓位的比例(%)",
     )
     
-    # 7. 最大杠杆倍数
+    # 7. 最大杠杆倍数与合约保证金模式
     maxLeverage: float = Field(
         default=5.0,
         ge=1.0,
         le=125.0,
         description="最大杠杆倍数；激进至少 2x，均衡允许 1x 到上限，稳定固定 1x"
+    )
+    marginMode: Literal["isolated", "cross"] = Field(
+        default="isolated",
+        description="合约保证金模式: isolated=逐仓（小资金实盘推荐默认）, cross=全仓",
     )
     
     # 8. 持仓方向限制
@@ -185,7 +460,7 @@ class StrategyConfigSchema(BaseModel):
         default_factory=TraderConfigSchema,
         description="交易员回合预算、复核节奏等运行配置",
     )
-    hardRiskPolicy: Optional[Dict[str, Any]] = Field(
+    hardRiskPolicy: Optional[HardRiskPolicySchema] = Field(
         default=None,
         description="不可由交易员绕过的账户、仓位、损失和订单硬约束",
     )
@@ -214,7 +489,11 @@ class StrategyConfigSchema(BaseModel):
     )
     decisionLlmModelId: Optional[int] = Field(
         default=None,
-        description="决策 LLM 模型管理主键；优先于 Agent 表 llm_model_id 与环境变量 llm 配置",
+        description="主计划大脑模型管理主键（Planner LLM，负责 4H+ 高价值波段主计划制定）；优先于 Agent 表 llm_model_id",
+    )
+    executorLlmModelId: Optional[int] = Field(
+        default=None,
+        description="辅助执行小脑模型管理主键（Executor LLM，如 DeepSeek，负责入场终审/持仓防守/预挂单复核/复盘）；留空时默认复用 decisionLlmModelId",
     )
     decisionLlmTemperature: float = Field(
         default=0.3,
@@ -305,6 +584,8 @@ class StrategyConfigSchema(BaseModel):
             self.maxLeverage = 1.0
         elif self.tradingStyle == TradingStyle.AGGRESSIVE and self.maxLeverage < 2:
             raise ValueError("激进交易风格必须允许至少 2x 杠杆")
+        if self.maxOrderAmount is not None and self.maxOrderAmount * self.maxLeverage < self.minOrderAmount:
+            raise ValueError("单笔最大保证金乘以最大杠杆不能小于单笔最小交易金额")
         return self
 
     class Config:
@@ -414,6 +695,10 @@ def expand_strategy_config_for_backtest(
     return merged
 
 
+# 实盘与回测共用配置展开入口
+expand_strategy_config = expand_strategy_config_for_backtest
+
+
 # ==================== Trading Agent Schema ====================
 
 class TradingAgentListParams(BaseModel):
@@ -427,10 +712,16 @@ class TradingAgentListItem(BaseModel):
     name: str = Field(..., description="Agent 名称")
     exchangeId: Optional[str] = Field(None, description="交易所账户ID")
     exchange: Optional[str] = Field(None, description="交易所标识")
+    exchangeAccountName: Optional[str] = Field(None, description="绑定的交易所账户名称/备注")
+    exchangeIsSandbox: Optional[bool] = Field(None, description="绑定交易所账户是否为模拟盘")
+    exchangeEnvironment: Optional[str] = Field(None, description="绑定交易所账户环境：sandbox/live")
+    exchangeApiKeyMasked: Optional[str] = Field(None, description="绑定交易所账户脱敏 API Key")
+    exchangeReadOnly: Optional[bool] = Field(None, description="绑定交易所账户是否只读")
     llmModelId: Optional[int] = Field(None, description="LLM 模型ID")
     llmModelName: Optional[str] = Field(None, description="LLM 模型名称")
     status: TradingAgentStatus = Field(..., description="运行状态")
     remark: Optional[str] = Field(None, description="备注")
+    isPinned: bool = Field(False, description="是否置顶（默认进入的 Agent）")
     lastRunAt: Optional[str] = Field(None, description="最近运行时间")
     createdAt: str = Field(..., description="创建时间")
     updatedAt: Optional[str] = Field(None, description="更新时间")

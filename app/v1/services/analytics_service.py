@@ -34,7 +34,7 @@ from app.v1.schemas.analytics_schema import (
 
 
 from app.v1.services.analytics_queries import AnalyticsQueries
-from app.v1.services.query_contracts import trading_sandbox_mode
+from app.v1.services.query_contracts import resolve_account_is_sandbox, trading_sandbox_mode
 
 
 class AnalyticsService(AnalyticsQueries):
@@ -62,7 +62,8 @@ class AnalyticsService(AnalyticsQueries):
                 passphrase=passphrase,
                 from_date=from_date,
                 to_date=to_date,
-                symbol=symbol
+                symbol=symbol,
+                is_sandbox=resolve_account_is_sandbox(account),
             )
 
         raise ValueError("不支持的交易所")
@@ -74,7 +75,9 @@ class AnalyticsService(AnalyticsQueries):
         passphrase: Optional[str],
         from_date: Optional[str] = None,
         to_date: Optional[str] = None,
-        symbol: Optional[str] = None
+        symbol: Optional[str] = None,
+        *,
+        is_sandbox: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """从OKX获取历史持仓数据"""
         if not passphrase:
@@ -86,7 +89,7 @@ class AnalyticsService(AnalyticsQueries):
                 API_KEY=api_key,
                 SECRET_KEY=api_secret,
                 PASSPHRASE=passphrase,
-                IS_SANDBOX=trading_sandbox_mode(),
+                IS_SANDBOX=trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox),
             )
 
             params = {}
@@ -150,7 +153,8 @@ class AnalyticsService(AnalyticsQueries):
                 api_key=api_key,
                 api_secret=api_secret,
                 passphrase=passphrase,
-                exchange_code=account.exchange.value
+                exchange_code=account.exchange.value,
+                is_sandbox=resolve_account_is_sandbox(account),
             )
 
         raise ValueError("不支持的交易所")
@@ -160,7 +164,9 @@ class AnalyticsService(AnalyticsQueries):
         api_key: str,
         api_secret: str,
         passphrase: Optional[str],
-        exchange_code: str
+        exchange_code: str,
+        *,
+        is_sandbox: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """从OKX获取账户余额"""
         if not passphrase:
@@ -172,7 +178,7 @@ class AnalyticsService(AnalyticsQueries):
                 API_KEY=api_key,
                 SECRET_KEY=api_secret,
                 PASSPHRASE=passphrase,
-                IS_SANDBOX=trading_sandbox_mode(),
+                IS_SANDBOX=trading_sandbox_mode() if is_sandbox is None else bool(is_sandbox),
             )
 
             balance_data = await client.get_account_balance()

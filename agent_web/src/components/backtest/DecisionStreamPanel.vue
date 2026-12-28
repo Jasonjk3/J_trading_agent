@@ -179,9 +179,9 @@
 
             <div class="price-route">
               <div class="price-node price-node--entry">
-                <span>{{ plan.orderType === 'limit' ? '限价委托' : '市价入场' }}</span>
+                <span>{{ plan.orderType === 'post_only' ? 'Maker 回抽限价' : plan.orderType === 'limit' ? '限价委托' : '市价入场' }}</span>
                 <strong class="mono">{{ formatPlanPrice(plan.limitPrice ?? plan.entryReference) }}</strong>
-                <small>{{ plan.orderType === 'limit' ? '价格触及后成交' : '按下一可执行价成交' }}</small>
+                <small>{{ plan.orderType === 'post_only' ? '只做 Maker，回抽触及成交' : plan.orderType === 'limit' ? '价格触及后成交' : '按下一可执行价成交' }}</small>
               </div>
               <div class="price-node price-node--stop">
                 <span>保护止损</span>
@@ -905,6 +905,7 @@ function formatPlanPrice(value?: number) {
 }
 
 function orderTypeLabel(value: string) {
+  if (value === 'post_only') return 'Maker 限价 (Post-Only)'
   return value === 'limit' ? '限价单' : value === 'market' ? '市价单' : value || '—'
 }
 
@@ -912,6 +913,9 @@ function executionRoleLabel(value: string) {
   return {
     trend_starter: '趋势主动首仓',
     pullback_add: '回撤加仓',
+    playbook_post_confirm_limit: '确认后 Maker 回抽单',
+    playbook_scale_in: '浮盈金字塔滚仓',
+    playbook_position_guard: '持仓防守哨兵',
     standalone: '独立订单',
   }[value] ?? value
 }

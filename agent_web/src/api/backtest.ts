@@ -1,5 +1,12 @@
 import { request } from './request'
-import type { StrategyConfig, ExchangeCode } from './agents'
+import type {
+  StrategyConfig,
+  ExchangeCode,
+  TradingPlaybook,
+  TradePostMortem,
+  TraderLesson,
+  CapitalPosture,
+} from './agents'
 
 /** K线周期 */
 export type KlineInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d'
@@ -58,7 +65,7 @@ export interface BacktestExecutionResult {
   amount?: number
   requestedLeverage?: number
   approvedLeverage?: number
-  orderType?: 'limit' | 'market'
+  orderType?: 'limit' | 'post_only' | 'market'
   limitPrice?: number | null
   stopLossPrice?: number | null
   takeProfitPrice?: number | null
@@ -222,7 +229,7 @@ export interface BacktestActiveOrder {
   action: string
   side: 'buy' | 'sell'
   positionSide: 'long' | 'short'
-  orderType: 'limit' | 'market'
+  orderType: 'limit' | 'post_only' | 'market'
   executionRole?: string
   limitPrice: number
   currentPrice?: number | null
@@ -300,6 +307,103 @@ export interface BacktestStatistics {
   balanceAtEnd?: number
   /** 未实现盈亏合计 */
   unrealizedPnlTotal?: number
+  /** 计划驱动 CIO 回测汇总统计 */
+  playbookSummary?: {
+    enabled?: boolean
+    barsEvaluated?: number
+    llmCallsMade?: number
+    playbookRevisions?: number
+    postMortemsCount?: number
+    lessonsCount?: number
+    finalVersion?: number
+    finalCapitalPosture?: CapitalPosture | null
+    finalGoalProgressPct?: number | null
+  }
+  /** 计划驱动 CIO 回测期间产生的各版本作战计划表 */
+  playbookHistory?: TradingPlaybook[]
+  /** 计划驱动 CIO 回测期间自动生成的平仓复盘 */
+  postMortems?: TradePostMortem[]
+  /** 计划驱动 CIO 回测期间提炼的经验纪律 */
+  lessonsLearned?: TraderLesson[]
+}
+
+/** 运行中 CIO 作战计划实时状态快照 */
+export interface BacktestLivePlaybookActionPlan {
+  plan_id: string
+  symbol: string
+  scenario_name?: string
+  direction: 'long' | 'short'
+  trigger_type?: string
+  status: string
+  status_reason?: string
+  entry_zone_low: number
+  entry_zone_high: number
+  order_type?: string
+  risk_pct_equity?: number
+  requested_leverage?: number
+  stop_loss_price?: number | null
+  tp1_price?: number | null
+  tp2_price?: number | null
+  tp2_executed_at?: string | null
+  tp3_price?: number | null
+  breakeven_moved?: boolean
+  resting_order_price?: number | null
+  entry_price?: number | null
+  thesis?: string
+  rationale?: string
+  scale_in_steps_count?: number
+  scale_in_count?: number
+}
+
+export interface BacktestLivePlaybookPreview {
+  enabled: boolean
+  barsEvaluated: number
+  llmCallsMade: number
+  savedRatioPct: number
+  playbookRevisions: number
+  postConfirmOrderStyle?: 'market' | 'maker_pullback' | string
+  freezeTacticalReplanInPosition?: boolean
+  requireCandleCloseForPositionGuard?: boolean
+  version: number
+  asOf?: string | null
+  capitalPosture?: CapitalPosture | null
+  goalProgressPct?: number | null
+  initialCapitalUsdt?: number | null
+  currentProfitUsdt?: number | null
+  targetProfitUsdt?: number | null
+  drawdownPct?: number | null
+  deployableMarginUsdt?: number | null
+  cashReservePct?: number | null
+  maxSingleTradeRiskPct?: number | null
+  strategicBias?: 'bullish' | 'bearish' | 'neutral' | string | null
+  macroNarrative?: string | null
+  strategicTargetRange?: string | null
+  falsificationPrice?: number | null
+  keySupports?: number[]
+  keyResistances?: number[]
+  tacticalRegime?: 'trend' | 'range' | 'transition' | string | null
+  tacticalSummary?: string | null
+  invalidationNarrative?: string | null
+  revisionSummary?: string | null
+  triggerReason?: string | null
+  actionPlans?: BacktestLivePlaybookActionPlan[]
+  wakeupTriggers?: Array<{
+    trigger_id: string
+    symbol?: string | null
+    kind: string
+    purpose: string
+    label?: string
+    direction?: string | null
+    target_price?: number | null
+    timeframe?: string | null
+    break_level?: number | null
+    retest_zone_low?: number | null
+    retest_zone_high?: number | null
+    status: string
+  }>
+  postMortemsCount?: number
+  recentPostMortems?: TradePostMortem[]
+  recentEvents?: Array<Record<string, unknown>>
 }
 
 /** 运行中进度快照内的曲线与统计（progress_snapshot.livePreview） */
@@ -326,6 +430,8 @@ export interface BacktestLivePreviewPayload {
   equity?: number
   /** 最近一次决策/成交摘要 */
   lastAction?: LiveLastAction | null
+  /** 新版 CIO 计划驱动引擎实时作战状态 */
+  playbook?: BacktestLivePlaybookPreview | null
 }
 
 /** 回测结果 */
@@ -362,6 +468,11 @@ export interface BacktestTask {
   name: string
   status: BacktestStatus
   progress: number
+  /** 当前后端进程中是否有活跃协程（false 且 status=running 表示后端重启导致中断） */
+  workerAlive?: boolean
+  /** progress_snapshot 中是否存在可续跑的断点 */
+  hasCheckpoint?: boolean
+  checkpointStep?: number | null
   createdAt: string
   startedAt?: string
   completedAt?: string
@@ -377,6 +488,7 @@ export interface BacktestListItem {
   id: string
   name: string
   status: BacktestStatus
+  workerAlive?: boolean
   agentId: string
   agentName?: string
   exchange: ExchangeCode
@@ -392,10 +504,10 @@ export interface BacktestListItem {
   completedAt?: string
 }
 
-/** 创建回测 DTO */
+/** 创建回测 DTO（interval 省略时由后端系统默认周期驱动） */
 export interface CreateBacktestDto {
   name: string
-  config: BacktestConfig
+  config: Omit<BacktestConfig, 'interval'> & { interval?: KlineInterval }
 }
 
 /** 回测进度响应 */
@@ -407,6 +519,9 @@ export interface BacktestProgressRes {
   currentStep?: number
   totalSteps?: number
   intervalSeconds?: number
+  workerAlive?: boolean
+  hasCheckpoint?: boolean
+  checkpointStep?: number | null
   livePreview?: BacktestLivePreviewPayload | null
 }
 
@@ -468,6 +583,15 @@ export const backtestApi = {
   /** 删除回测 */
   delete(id: string): Promise<void> {
     return request.delete(`/v1/backtest/${id}`) as Promise<void>
+  },
+
+  /** 恢复因后端重启或异常中断的回测任务 */
+  resume(id: string): Promise<{ id: string; resumedFromCheckpoint: boolean; resumedStep?: number | null }> {
+    return request.post(`/v1/backtest/${id}/resume`) as Promise<{
+      id: string
+      resumedFromCheckpoint: boolean
+      resumedStep?: number | null
+    }>
   },
 
   /** 重新运行回测 */

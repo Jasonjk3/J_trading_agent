@@ -19,6 +19,7 @@ from app.v1.api.model_management_api import router as model_management_router
 from app.v1.api.prompt_template_api import router as prompt_template_router
 from app.v1.api.exchange_account_api import router as exchange_account_router
 from app.v1.api.position_api import router as position_router
+from app.v1.api.order_api import router as order_router
 from app.v1.api.market_api import router as market_router
 from app.v1.api.manual_trading_api import router as manual_trading_router
 from app.v1.api.analytics_api import router as analytics_router
@@ -29,6 +30,11 @@ from app.v1.api.technical_analysis_api import router as technical_analysis_route
 from app.v1.api.paper_trading_api import router as paper_trading_router
 from app.v1.api.message_push_api import router as message_push_router
 from app.v1.api.data_monitor_api import router as data_monitor_router
+from app.v1.api.trade_trajectory_api import router as trade_trajectory_router
+from app.v1.api.trading_account_api import router as trading_account_router
+from app.v1.api.deep_research_api import router as deep_research_router
+from app.v1.api.position_analysis_api import router as position_analysis_router
+from app.v1.api.opportunity_analysis_api import router as opportunity_analysis_router
 
 __all__ = [
     "auth_router",
@@ -44,6 +50,7 @@ __all__ = [
     "prompt_template_router",
     "exchange_account_router",
     "position_router",
+    "order_router",
     "market_router",
     "manual_trading_router",
     "analytics_router",
@@ -54,4 +61,9 @@ __all__ = [
     "paper_trading_router",
     "message_push_router",
     "data_monitor_router",
+    "trade_trajectory_router",
+    "trading_account_router",
+    "deep_research_router",
+    "position_analysis_router",
+    "opportunity_analysis_router",
 ]

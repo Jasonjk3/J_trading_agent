@@ -28,6 +28,8 @@ class ExchangeAccountListItem(BaseModel):
     lastVerifiedAt: Optional[str] = Field(None, description="最后校验时间")
     enabled: bool = Field(..., description="是否启用")
     readOnly: Optional[bool] = Field(None, description="是否只读")
+    isSandbox: bool = Field(False, description="是否为模拟盘账户（True=OKX模拟盘，False=OKX实盘）")
+    environment: Optional[str] = Field(None, description="账户环境标识: sandbox | live")
     apiKeyMasked: Optional[str] = Field(None, description="脱敏后的API Key")
     hasPassphrase: Optional[bool] = Field(None, description="是否需要Passphrase")
     createdAt: str = Field(..., description="创建时间")
@@ -51,6 +53,7 @@ class CreateExchangeAccountRequest(BaseModel):
     passphrase: Optional[str] = Field(None, description="Passphrase（OKX等需要）", max_length=255)
     remark: Optional[str] = Field(None, description="备注名", max_length=100)
     readOnly: Optional[bool] = Field(False, description="是否只读")
+    isSandbox: Optional[bool] = Field(False, description="是否为模拟盘账户（True=OKX模拟盘，False=OKX实盘）")
     enabled: Optional[bool] = Field(True, description="是否启用")
 
     class Config:
@@ -74,6 +77,7 @@ class UpdateExchangeAccountRequest(BaseModel):
     passphrase: Optional[str] = Field(None, description="Passphrase", max_length=255)
     remark: Optional[str] = Field(None, description="备注名", max_length=100)
     readOnly: Optional[bool] = Field(None, description="是否只读")
+    isSandbox: Optional[bool] = Field(None, description="是否为模拟盘账户（True=OKX模拟盘，False=OKX实盘）")
     enabled: Optional[bool] = Field(None, description="是否启用")
 
     class Config:

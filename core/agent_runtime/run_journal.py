@@ -63,13 +63,14 @@ class JournalToolGateway(ToolGateway):
 
     async def execute(self, call, action_id):
         fingerprint = digest({"name": call.name, "arguments": call.arguments, "argument_error": call.argument_error,
-                              "version": self.tools[call.name].version if call.name in self.tools else None,
+                              "version": self.tool_version(call.name),
                               "user": self.context.principal.user_id})
         cached = await self.journal.step("tool:" + action_id, "tool", fingerprint)
         if cached is not None:
             # Current authorization always precedes checkpoint reuse.
             if not self._allowed(call.name):
                 return await super().execute(call, action_id)
+            self.reconcile_replayed_result(call, cached["output"], cached["failed"])
             self.audit.append(cached["audit"])
             return cached["output"], cached["failed"]
         output, failed = await super().execute(call, action_id)

@@ -1,0 +1,8 @@
+# 部署脚本与容器配置必须保持 LF：
+# Windows 上 clone（core.autocrlf=true）若转成 CRLF，直接 tar 到 Linux 后
+# 会以 "bad interpreter: /bin/sh^M" 或 "$'\r': command not found" 失败。
+*.sh                text eol=lf
+*.conf              text eol=lf
+*.Dockerfile        text eol=lf
+Dockerfile          text eol=lf
+docker-compose.yml  text eol=lf

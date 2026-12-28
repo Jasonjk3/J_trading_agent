@@ -83,7 +83,7 @@
 import { ref, computed, onMounted, onUnmounted, markRaw } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
-  User, Connection, TrendCharts, Cpu, List, PieChart,
+  User, Connection, TrendCharts, Cpu, PieChart,
   ArrowRight, Wallet, Money, DataAnalysis,
 } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
@@ -138,9 +138,8 @@ const statCards = computed(() => [
 const quickLinks = [
   { to: '/users', name: '用户管理', desc: '管理系统用户与权限', icon: markRaw(User), color: '#2563EB' },
   { to: '/exchange-accounts', name: '交易所配置', desc: '绑定与配置交易所账户', icon: markRaw(Connection), color: '#2563EB' },
-  { to: '/positions', name: '持仓管理', desc: '查看与管理当前持仓', icon: markRaw(TrendCharts), color: '#F59E0B' },
+  { to: '/trading-accounts', name: '交易账号管理', desc: '查看账号余额、近期收益、持仓与交易记录', icon: markRaw(Wallet), color: '#F59E0B' },
   { to: '/agents', name: 'Agent 交易', desc: '配置与运行交易 Agent', icon: markRaw(Cpu), color: '#2563EB' },
-  { to: '/orders', name: '交易记录', desc: '查看历史委托与成交', icon: markRaw(List), color: '#2563EB' },
   { to: '/analytics', name: '收益分析', desc: '收益与回撤分析报表', icon: markRaw(PieChart), color: '#16A34A' },
   { to: '/technical-analysis', name: '技术指标分析', desc: '多周期指标与 Agent 报告', icon: markRaw(TrendCharts), color: '#2563EB' },
 ]

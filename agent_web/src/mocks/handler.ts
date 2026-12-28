@@ -1115,7 +1115,10 @@ function createBacktest(dto: CreateBacktestDto): { id: string } {
     status: 'running',
     progress: 0,
     createdAt: now,
-    config: dto.config
+    config: {
+      ...dto.config,
+      interval: dto.config.interval || '1h',
+    }
   }
   mockBacktests.unshift(task)
   
@@ -1388,9 +1391,21 @@ function updateNewsIntelAgent(id: string, body: any) {
 
 function getNewsTimelineItems(
   agentId: string,
-  params?: { order?: string; page?: number; pageSize?: number; keyword?: string }
+  params?: { order?: string; page?: number; pageSize?: number; keyword?: string; from?: string; to?: string }
 ) {
   let list = [...(mockNewsTimelineByAgent[agentId] || [])]
+  if (params?.from) {
+    const fromTs = new Date(params.from).getTime()
+    if (!Number.isNaN(fromTs)) {
+      list = list.filter((it) => new Date(it.sortTime).getTime() >= fromTs)
+    }
+  }
+  if (params?.to) {
+    const toTs = new Date(params.to).getTime()
+    if (!Number.isNaN(toTs)) {
+      list = list.filter((it) => new Date(it.sortTime).getTime() <= toTs)
+    }
+  }
   const kw = (params?.keyword || '').trim().toLowerCase()
   if (kw) {
     list = list.filter(
@@ -1439,6 +1454,27 @@ function handleNewsIntelligenceRoute(
         sortTime: now,
       })
       return { success: true, inserted: 1, message: '已写入 1 条资讯' }
+    })
+  }
+  const batchDeleteItemsMatch = urlPath.match(/^\/v1\/news-intelligence-agents\/([^/]+)\/items\/batch-delete$/)
+  if (method === 'POST' && batchDeleteItemsMatch) {
+    const agentId = batchDeleteItemsMatch[1]
+    return delay(200).then(() => {
+      const idSet = new Set<string>(Array.isArray(body?.itemIds) ? body.itemIds : [])
+      const list = mockNewsTimelineByAgent[agentId] || []
+      const before = list.length
+      mockNewsTimelineByAgent[agentId] = list.filter((it) => !idSet.has(it.id))
+      return { deleted: before - mockNewsTimelineByAgent[agentId].length }
+    })
+  }
+  const singleItemMatch = urlPath.match(/^\/v1\/news-intelligence-agents\/([^/]+)\/items\/([^/]+)$/)
+  if (method === 'DELETE' && singleItemMatch) {
+    const [, agentId, itemId] = singleItemMatch
+    return delay(200).then(() => {
+      const list = mockNewsTimelineByAgent[agentId] || []
+      const idx = list.findIndex((it) => it.id === itemId)
+      if (idx === -1) throw new Error('资讯不存在或已删除')
+      list.splice(idx, 1)
     })
   }
   const itemsMatch = urlPath.match(/^\/v1\/news-intelligence-agents\/([^/]+)\/items$/)

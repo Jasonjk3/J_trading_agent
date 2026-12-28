@@ -21,6 +21,8 @@ class ConversationRuntimeSettings:
     timeout_seconds: float = 180
     tool_timeout_seconds: float = 15
     tool_max_output_bytes: int = 32768
+    tool_routing_enabled: bool = True
+    tool_routing_max_initial_groups: int = 3
 
     def __post_init__(self):
         self.budget()
@@ -32,6 +34,8 @@ class ConversationRuntimeSettings:
             raise ValueError("conversation timeouts must be positive")
         if self.tool_max_output_bytes < 256:
             raise ValueError("tool_max_output_bytes must be at least 256")
+        if self.tool_routing_max_initial_groups < 1:
+            raise ValueError("tool_routing_max_initial_groups must be positive")
 
     def budget(self) -> AgentLoopBudget:
         return AgentLoopBudget(
@@ -51,9 +55,9 @@ class ConversationRuntimeSettings:
             raw = os.getenv("AGENT_CONVERSATION_" + name.upper())
             if raw is None:
                 continue
-            if name == "enabled":
+            if isinstance(field.default, bool):
                 if raw.lower() not in {"true", "false", "1", "0"}:
-                    raise ValueError("AGENT_CONVERSATION_ENABLED must be true or false")
+                    raise ValueError(f"AGENT_CONVERSATION_{name.upper()} must be true or false")
                 values[name] = raw.lower() in {"true", "1"}
             else:
                 values[name] = type(field.default)(raw)

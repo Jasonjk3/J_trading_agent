@@ -27,8 +27,8 @@ def user_content(message, images):
 
 
 class AgentRuntimeFacade:
-    def __init__(self, provider, tools, settings):
-        self.provider, self.tools, self.settings = provider, tools, settings
+    def __init__(self, provider, tools, settings, *, router=None):
+        self.provider, self.tools, self.settings, self.router = provider, tools, settings, router
         self.last_result = None
 
     async def execute(self, request):
@@ -40,6 +40,21 @@ class AgentRuntimeFacade:
             provider = JournalProvider(provider, request.context.journal)
             gateway_type = JournalToolGateway
             gateway_options["journal"] = request.context.journal
+        if self.router is not None and self.settings.tool_routing_enabled:
+            authorized_groups = {
+                tool.group
+                for tool in self.tools
+                if tool.side_effect == "none"
+                and tool.name in request.context.principal.allowed_tools
+                and request.context.principal.user_id
+            }
+            initial_groups = self.router.route(
+                request.message,
+                request.history,
+                authorized_groups,
+                max_groups=self.settings.tool_routing_max_initial_groups,
+            )
+            gateway_options.update(router=self.router, initial_groups=initial_groups, enable_routing=True)
         gateway = gateway_type(self.tools, request.context,
                               timeout_seconds=self.settings.tool_timeout_seconds,
                               max_output_bytes=self.settings.tool_max_output_bytes, **gateway_options)
@@ -78,6 +93,7 @@ class AgentRuntimeFacade:
                 "model_turns": state.model_turns, "tool_actions": state.tool_actions,
                 "total_tokens": state.total_tokens, "compactions": state.compaction_count,
                 "output_repairs": state.output_repair_attempts, "tool_audit": gateway.audit,
+                **({"tool_routing": gateway.routing_snapshot()} if gateway.routing_enabled else {}),
             }
             self.last_result = result
         return result

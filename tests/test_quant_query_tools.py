@@ -23,7 +23,7 @@ from test_conversation_runs import setup
 def test_registry_has_only_reviewed_queries_and_role_scoped_monitor_tools():
     tools = {tool.name: tool for tool in conversation_tools("owner", object())}
     admin = {tool.name for tool in conversation_tools("owner", object(), is_admin=True)}
-    assert len(tools) == 48 and len(admin) == 50
+    assert len(tools) == 56 and len(admin) == 58
     assert admin - set(tools) == {"monitor_tasks", "monitor_events"}
     assert all(tool.side_effect == "none" and tool.parameters["additionalProperties"] is False for tool in tools.values())
     assert all(not {"user_id", "tenant_id", "is_admin", "api_key", "url", "sql"} & set(tool.parameters["properties"]) for tool in tools.values())
