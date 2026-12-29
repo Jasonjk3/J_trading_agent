@@ -227,6 +227,33 @@ def _extract_closed_ohlcv_bars(
     return out
 
 
+def _compute_ema_last(values: Sequence[float], period: int) -> Optional[float]:
+    if not values or len(values) < period or period <= 0:
+        return None
+    k = 2.0 / (period + 1.0)
+    ema = sum(values[:period]) / float(period)
+    for v in values[period:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+def _compute_atr_last(
+    bars: Sequence[tuple[float, float, float, float, float, Optional[datetime]]],
+    period: int = 14,
+) -> Optional[float]:
+    if len(bars) < 2:
+        return None
+    trs: List[float] = []
+    for i in range(1, len(bars)):
+        _, h, l, _, _, _ = bars[i]
+        prev_c = bars[i - 1][3]
+        trs.append(max(h - l, abs(h - prev_c), abs(l - prev_c)))
+    if not trs:
+        return None
+    window = trs[-period:] if len(trs) >= period else trs
+    return sum(window) / float(len(window))
+
+
 def _check_closed_candle_break(
     symbol: str,
     direction: Literal["above", "below"],
@@ -718,6 +745,19 @@ class PlaybookWatcher:
                     eff_bar_low = cur_px
                     eff_bar_high = cur_px
 
+                # 动态 TP2 追踪模式（仅在狙击模式 + 未设 TP3 + 未显式关闭 dynamicTp2Trailing 时启用）
+                dynamic_tp2 = bool(
+                    sniper_mode
+                    and t_cfg_early.get("dynamicTp2Trailing", True)
+                    and plan.tp3_price is None
+                    and plan.tp2_price is not None
+                )
+                safety_tp_val = (
+                    self._compute_dynamic_safety_tp(plan.direction, entry_px, float(plan.tp2_price))
+                    if (dynamic_tp2 and entry_px > 0 and plan.tp2_price is not None)
+                    else (plan.tp3_price or plan.tp2_price)
+                )
+
                 # 仅当未托管给交易所原生分批 OCO 单时，才由本地轮询兜底触发 TP3/TP2/TP1 市价平仓（回测/影子/小仓位未拆分）
                 if not native_split_tp:
                     # 1) 若配置了三梯队止盈（tp3_price），优先检查 TP3 全平，其次 TP2 分批减仓
@@ -779,8 +819,8 @@ class PlaybookWatcher:
                                     plan.breakeven_moved = True
                                 changed = True
                                 continue
-                    elif plan.tp2_price is not None and cur_px is not None:
-                        # 标准两段止盈：优先检查 TP2（全平）
+                    elif not dynamic_tp2 and plan.tp2_price is not None and cur_px is not None:
+                        # 传统两段止盈（非动态模式）：优先检查 TP2（全平）
                         tp2_hit = (
                             (plan.direction == "long" and (eff_bar_high or cur_px) >= plan.tp2_price)
                             or (plan.direction == "short" and (eff_bar_low or cur_px) <= plan.tp2_price)
@@ -815,6 +855,29 @@ class PlaybookWatcher:
                                     raw_be = round(entry_px * (1.0 - self.BREAKEVEN_FEE_BUFFER_RATIO), 6)
                                     cur_sl_f = float(plan.current_stop_loss or 0.0)
                                     breakeven_sl = min(raw_be, cur_sl_f) if cur_sl_f > 0 else raw_be
+                            # 若同拍已同时触达 TP2 且开启动态 TP2 延展，立刻锁定 TP2 利润地板
+                            same_bar_tp2_hit = bool(
+                                dynamic_tp2
+                                and plan.tp2_price is not None
+                                and (
+                                    (plan.direction == "long" and (eff_bar_high or cur_px) >= float(plan.tp2_price))
+                                    or (plan.direction == "short" and (eff_bar_low or cur_px) <= float(plan.tp2_price))
+                                )
+                            )
+                            if same_bar_tp2_hit and plan.tp2_price is not None:
+                                plan.tp2_trailing_activated = True
+                                if plan.direction == "long":
+                                    tp2_floor = round(float(plan.tp2_price) * 0.994, 6)
+                                    if tp2_floor < cur_px * 0.9985:
+                                        breakeven_sl = max(breakeven_sl or 0.0, tp2_floor)
+                                else:
+                                    tp2_floor = round(float(plan.tp2_price) * 1.006, 6)
+                                    if tp2_floor > cur_px * 1.0015:
+                                        breakeven_sl = (
+                                            min(breakeven_sl, tp2_floor)
+                                            if breakeven_sl and breakeven_sl > 0
+                                            else tp2_floor
+                                        )
                             auto_actions.append({
                                 "kind": "tp1_partial_close",
                                 "plan_id": plan.plan_id,
@@ -823,13 +886,14 @@ class PlaybookWatcher:
                                 "close_ratio": float(plan.tp1_close_ratio),
                                 "quantity": reduce_qty,
                                 "trigger_price": plan.tp1_price,
-                                "move_sl_to_breakeven": bool(plan.move_sl_to_breakeven_on_tp1 and breakeven_sl),
+                                "move_sl_to_breakeven": bool((plan.move_sl_to_breakeven_on_tp1 or same_bar_tp2_hit) and breakeven_sl),
                                 "breakeven_sl_price": breakeven_sl,
-                                "tp2_price": plan.tp3_price or plan.tp2_price,
+                                "tp2_price": safety_tp_val,
                                 "reason": (
                                     f"触发计划 {plan.scenario_name or plan.plan_id} TP1 止盈位 {plan.tp1_price}，"
                                     f"自动减仓 {int(plan.tp1_close_ratio * 100)}%"
                                     + (f" 并将止损移至保护价 {breakeven_sl}" if breakeven_sl else "")
+                                    + ("（已同步锁定 TP2 利润地板，开启尾仓动态追踪）" if same_bar_tp2_hit else "")
                                 ),
                             })
                             plan.status = "tp1_hit"
@@ -839,6 +903,113 @@ class PlaybookWatcher:
                                 plan.breakeven_moved = True
                             changed = True
                             continue
+
+                # 3A.2 TP1 后 0-Token 动态 TP2 延展：4H 结构追踪止损 + TP2 利润地板 + 1H 右侧衰竭全平（回测与实盘通用）
+                if dynamic_tp2 and plan.status == "tp1_hit" and cur_px is not None and entry_px > 0 and plan.tp2_price is not None:
+                    # A) 首次触达 TP2 时激活动态利润地板（不直接封顶全平）
+                    if not plan.tp2_trailing_activated:
+                        tp2_touched = (
+                            (plan.direction == "long" and (eff_bar_high or cur_px) >= float(plan.tp2_price))
+                            or (plan.direction == "short" and (eff_bar_low or cur_px) <= float(plan.tp2_price))
+                        )
+                        if tp2_touched:
+                            plan.tp2_trailing_activated = True
+                            changed = True
+
+                    bars_1h = _extract_closed_ohlcv_bars(plan.symbol, "1h", snapshot, now_utc)
+                    ema20_1h = _compute_ema_last([b[3] for b in bars_1h], 20) if bars_1h else None
+
+                    # B) 激活 TP2 地板后，若出现新鲜已收盘 1H 放量长影反转或实体跌/涨破 1H EMA20，立即右侧衰竭全平
+                    if plan.tp2_trailing_activated and bars_1h:
+                        o1, h1, l1, c1, v1, close_dt1 = bars_1h[-1]
+                        tp1_dt = _aware(plan.tp1_executed_at)
+                        fresh_after_tp1 = close_dt1 is None or (
+                            (tp1_dt is None or close_dt1 > tp1_dt + timedelta(seconds=1))
+                            and (entry_dt is None or close_dt1 > entry_dt + timedelta(seconds=1))
+                        )
+                        if fresh_after_tp1 and (h1 - l1) > 1e-12:
+                            total1 = h1 - l1
+                            body1 = abs(c1 - o1)
+                            upper1 = h1 - max(o1, c1)
+                            lower1 = min(o1, c1) - l1
+                            vol_win1 = [b[4] for b in bars_1h[-21:-1] if b[4] > 0]
+                            vol_ma1 = (sum(vol_win1) / len(vol_win1)) if vol_win1 else 0.0
+                            vol_r1 = (v1 / vol_ma1) if (vol_ma1 > 1e-12 and v1 > 0) else 1.0
+                            valid_imp1 = (total1 / c1 >= 0.012) or (total1 / c1 >= 0.008 and vol_r1 >= 1.3)
+                            exit_tag = ""
+                            if plan.direction == "long":
+                                if valid_imp1 and (upper1 / total1) >= 0.45 and upper1 >= body1 * 1.2:
+                                    exit_tag = "1H 长上影滞涨衰竭"
+                                elif ema20_1h is not None and c1 < ema20_1h and c1 < o1:
+                                    exit_tag = "1H 实体跌破 EMA20"
+                            else:
+                                if valid_imp1 and (lower1 / total1) >= 0.45 and lower1 >= body1 * 1.2:
+                                    exit_tag = "1H 长下影企稳衰竭"
+                                elif ema20_1h is not None and c1 > ema20_1h and c1 > o1:
+                                    exit_tag = "1H 实体上破 EMA20"
+                            if exit_tag:
+                                auto_actions.append({
+                                    "kind": "tp2_dynamic_exit",
+                                    "plan_id": plan.plan_id,
+                                    "symbol": plan.symbol,
+                                    "action": "close_long" if plan.direction == "long" else "close_short",
+                                    "quantity": pos_qty,
+                                    "trigger_price": None,
+                                    "reason": f"TP2 动态延展右侧衰竭止盈（{exit_tag}, close={c1:.2f}, vol={vol_r1:.2f}x）",
+                                })
+                                continue
+
+                    # C) 单调棘轮追踪保护止损：4H 前一已收盘结构低/高点 + 1H EMA20 缓冲 + TP2 利润地板
+                    bars_4h = _extract_closed_ohlcv_bars(plan.symbol, "4h", snapshot, now_utc)
+                    atr_1h = _compute_atr_last(bars_1h, 14) if bars_1h else None
+                    atr_4h = _compute_atr_last(bars_4h, 14) if bars_4h else None
+                    atr_buf = atr_1h if atr_1h is not None else (atr_4h * 0.5 if atr_4h is not None else cur_px * 0.008)
+
+                    cand_sl: Optional[float] = None
+                    if bars_4h:
+                        _, h4, l4, _, _, close_dt4 = bars_4h[-1]
+                        fresh_4h = close_dt4 is None or entry_dt is None or close_dt4 > entry_dt + timedelta(seconds=1)
+                        if fresh_4h:
+                            if plan.direction == "long":
+                                struct_ref = min(l4, ema20_1h) if ema20_1h is not None else l4
+                                cand_sl = round(struct_ref - 0.30 * atr_buf, 6)
+                            else:
+                                struct_ref = max(h4, ema20_1h) if ema20_1h is not None else h4
+                                cand_sl = round(struct_ref + 0.30 * atr_buf, 6)
+
+                    if plan.tp2_trailing_activated:
+                        tp2_floor = round(float(plan.tp2_price) * (0.994 if plan.direction == "long" else 1.006), 6)
+                        if plan.direction == "long":
+                            cand_sl = max(cand_sl, tp2_floor) if cand_sl is not None else tp2_floor
+                        else:
+                            cand_sl = min(cand_sl, tp2_floor) if cand_sl is not None else tp2_floor
+
+                    cur_sl_f = float(plan.current_stop_loss or plan.stop_loss_price or 0.0)
+                    sl_improved = False
+                    if cand_sl is not None and cand_sl > 0:
+                        if plan.direction == "long":
+                            sl_improved = cand_sl < cur_px * 0.9985 and (cur_sl_f <= 0 or cand_sl >= cur_sl_f * 1.002)
+                        else:
+                            sl_improved = cand_sl > cur_px * 1.0015 and (cur_sl_f <= 0 or cand_sl <= cur_sl_f * 0.998)
+
+                    if sl_improved and cand_sl is not None:
+                        plan.current_stop_loss = cand_sl
+                        plan.breakeven_moved = True
+                        plan.last_trailing_sl_bar_ts = now_utc
+                        changed = True
+                        auto_actions.append({
+                            "kind": "trailing_stop_update",
+                            "plan_id": plan.plan_id,
+                            "symbol": plan.symbol,
+                            "action": "update_protection",
+                            "direction": plan.direction,
+                            "stop_loss_price": cand_sl,
+                            "take_profit_price": safety_tp_val,
+                            "reason": (
+                                f"动态止盈追踪：{'上移' if plan.direction == 'long' else '下移'}保护止损至 {cand_sl:.2f}"
+                                + ("（TP2 利润地板已锁）" if plan.tp2_trailing_activated else "（4H 结构追踪）")
+                            ),
+                        })
 
                 # 3A.5 浮盈滚仓子阶梯监测（仅在 in_position 阶段且严格浮盈时触发，严禁浮亏补仓；进入 TP1 收获阶段后不再滚仓）
                 if plan.status == "in_position" and plan.scale_in_steps and cur_px is not None and entry_px > 0 and pos_qty > 0:
@@ -1494,6 +1665,14 @@ class PlaybookWatcher:
         return False
 
     @staticmethod
+    def _compute_dynamic_safety_tp(direction: str, entry_px: float, tp2_px: float) -> float:
+        """计算动态 TP2 追踪模式下的防断网远端兜底止盈（默认向外延展一倍波段目标空间）。"""
+        wave = abs(float(tp2_px) - float(entry_px))
+        if direction == "long":
+            return round(float(tp2_px) + wave, 6)
+        return round(max(float(tp2_px) * 0.5, float(tp2_px) - wave), 6)
+
+    @staticmethod
     def _is_entry_triggered(
         plan: ActionPlanItem,
         cur_px: float,
@@ -1527,17 +1706,30 @@ class PlaybookWatcher:
         if close_dt is not None and created_dt is not None and close_dt <= created_dt + timedelta(seconds=1):
             return False, ""
 
-        # 剩余空间与止损安全校验：已击穿止损或已一步走穿 TP1 时绝不盲目追单
+        # 剩余空间与止损安全校验：已击穿止损、已飞离结构带追单、或剩余 TP1 空间不足时绝不盲目追单
+        mid_entry = (float(plan.entry_zone_low) + float(plan.entry_zone_high)) / 2.0
+        zone_width = max(0.0, float(plan.entry_zone_high) - float(plan.entry_zone_low))
+        max_chase_dist = max(zone_width * 1.1, c * 0.010)
         if plan.direction == "short":
             if c >= plan.stop_loss_price:
                 return False, ""
-            if plan.tp1_price is not None and c <= plan.tp1_price:
+            if c < float(plan.entry_zone_low) - max_chase_dist:
                 return False, ""
+            if plan.tp1_price is not None:
+                orig_tp1_dist = max(0.0, mid_entry - float(plan.tp1_price))
+                rem_tp1_dist = c - float(plan.tp1_price)
+                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.40, c * 0.006):
+                    return False, ""
         else:
             if c <= plan.stop_loss_price:
                 return False, ""
-            if plan.tp1_price is not None and c >= plan.tp1_price:
+            if c > float(plan.entry_zone_high) + max_chase_dist:
                 return False, ""
+            if plan.tp1_price is not None:
+                orig_tp1_dist = max(0.0, float(plan.tp1_price) - mid_entry)
+                rem_tp1_dist = float(plan.tp1_price) - c
+                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.40, c * 0.006):
+                    return False, ""
 
         # 结构带刺入校验（留 0.2% 容差，消除差 $0.20 踏空的悬崖效应）
         zone_lo = float(plan.entry_zone_low) * 0.998
@@ -1550,11 +1742,14 @@ class PlaybookWatcher:
         total = h - l
         if total <= 1e-12:
             return False, ""
+        range_pct = total / c
 
         vol_window = [b[4] for b in bars[-21:-1] if b[4] > 0]
         vol_ma20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
         vol_ratio = (v / vol_ma20) if (vol_ma20 > 1e-12 and v > 0) else 1.0
         high_vol = vol_ratio >= 1.3
+        # 长影线有效振幅/量能底线：过滤横盘缩量小毛刺十字星（如 0.40x 缩量 + 0.65% 芝麻振幅）
+        valid_wick_impulse = (range_pct >= 0.012) or (range_pct >= 0.008 and vol_ratio >= 0.55)
 
         body = abs(c - o)
         upper_wick = h - max(o, c)
@@ -1569,7 +1764,13 @@ class PlaybookWatcher:
 
         pattern_tag = ""
         if plan.direction == "short":
-            if touched_now and upper_ratio >= wick_thresh and upper_wick >= body * wick_to_body_min and c <= zone_hi:
+            if (
+                touched_now
+                and valid_wick_impulse
+                and upper_ratio >= wick_thresh
+                and upper_wick >= body * wick_to_body_min
+                and c <= zone_hi
+            ):
                 pattern_tag = "放量长上影滞涨" if high_vol else "长上影滞涨"
             elif (
                 (touched_now or touched_prev)
@@ -1580,7 +1781,13 @@ class PlaybookWatcher:
             ):
                 pattern_tag = "放量阴线受阻反包" if high_vol else "阴线受阻反包"
         else:
-            if touched_now and lower_ratio >= wick_thresh and lower_wick >= body * wick_to_body_min and c >= zone_lo:
+            if (
+                touched_now
+                and valid_wick_impulse
+                and lower_ratio >= wick_thresh
+                and lower_wick >= body * wick_to_body_min
+                and c >= zone_lo
+            ):
                 pattern_tag = "放量长下影企稳" if high_vol else "长下影企稳"
             elif (
                 (touched_now or touched_prev)

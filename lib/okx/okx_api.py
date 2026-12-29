@@ -264,6 +264,39 @@ class ApiService(OkxBase):
         except Exception as e:
             raise Exception(f"获取K线数据失败: {str(e)}")
 
+    async def get_history_candlesticks(self, inst_id: str, bar: str = "1m", before: str = None,
+                                       after: str = None, limit: int = 100) -> List[List]:
+        """获取历史K线数据（GET /api/v5/market/history-candles），用于回拉较早历史数据。
+
+        Args:
+            inst_id: 产品ID，如 BTC-USDT
+            bar: K线周期，如 1m/3m/5m/15m/30m/1H/2H/4H/6H/12H/1D/1W/1M
+            before: 毫秒时间戳字符串（晚于该时间）
+            after: 毫秒时间戳字符串（早于该时间）
+            limit: 分页返回的结果集数量，OKX 该接口上限 100
+
+        Returns:
+            List[List]: K线数据列表
+        """
+        path = "/market/history-candles"
+        params = {
+            "instId": inst_id,
+            "bar": bar,
+        }
+
+        if before:
+            params["before"] = before
+        if after:
+            params["after"] = after
+        if limit:
+            params["limit"] = str(min(int(limit), 100))
+
+        try:
+            response = await self._request("GET", path, params=params)
+            return response.get("data", [])
+        except Exception as e:
+            raise Exception(f"获取历史K线数据失败: {str(e)}")
+
     async def get_trades(self, inst_id: str, limit: int = 100) -> List[Dict]:
         """获取交易产品公共成交数据
 

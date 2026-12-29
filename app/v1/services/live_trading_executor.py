@@ -814,6 +814,37 @@ class LiveTradingExecutor:
                 logger.warning(f"[LiveTradingExecutor] {err_msg}")
                 return False, err_msg, None
 
+        if action == "update_protection":
+            raw_sym_u = str(decision.get("symbol") or "").strip()
+            sym_u = to_canonical_symbol(raw_sym_u)
+            pos_side_u = str(decision.get("direction") or "").strip().lower()
+            new_sl_dec = _dec(decision.get("stop_loss_price"), "0")
+            new_tp_dec = _dec(decision.get("take_profit_price"), "0")
+            if not sym_u or pos_side_u not in {"long", "short"} or new_sl_dec <= 0:
+                return False, "update_protection 参数无效", None
+            try:
+                await self._sync_reduced_position_protection(
+                    sym_u,
+                    pos_side_u,
+                    override_stop_loss=new_sl_dec,
+                    override_take_profit=new_tp_dec if new_tp_dec > 0 else None,
+                    raise_on_error=True,
+                )
+                await self.save_runtime_state(session)
+                await create_agent_operation(
+                    session=session,
+                    agent_id=self.agent.id,
+                    operation_type=OperationType.OTHER,
+                    symbol=sym_u,
+                    reason=str(decision.get("reason") or f"动态追踪上移/下移保护止损至 {new_sl_dec}"),
+                    result=OperationResult.SUCCESS,
+                )
+                return True, None, {"updated": True, "stop_loss_price": float(new_sl_dec)}
+            except Exception as upd_exc:
+                err_msg = f"更新保护止损失败({sym_u} {pos_side_u}): {upd_exc}"
+                logger.warning(f"[LiveTradingExecutor] {err_msg}")
+                return False, err_msg, None
+
         if action == "system_error":
             reason = str(decision.get("reason") or "交易决策系统错误")
             error_type = str(decision.get("error_type") or "unknown_system_error")
@@ -1666,7 +1697,11 @@ class LiveTradingExecutor:
                     ):
                         if aid and str(aid) not in old_ids:
                             old_ids.append(str(aid))
-                    tp2_dec = _dec(meta.get("tp2_price") or meta.get("take_profit_price"), "0")
+                    tp2_dec = (
+                        _dec(meta.get("take_profit_price") or meta.get("tp2_price"), "0")
+                        if meta.get("dynamic_tp2_trailing")
+                        else _dec(meta.get("tp2_price") or meta.get("take_profit_price"), "0")
+                    )
                     try:
                         protective = await self.adapter.replace_protective_algo_orders(
                             symbol=pos.symbol,

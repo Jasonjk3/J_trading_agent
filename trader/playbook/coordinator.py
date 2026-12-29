@@ -623,18 +623,52 @@ class PlaybookCoordinator:
                 "policy": current_playbook.manual_lock_breach_policy,
             })
 
-        # 0.2 达标瞬间锁利（已移除 48h 强制冷静锁定期）：首次跨入 goal_achieved 时按配置全平并撤销在途挂单锁住利润
+        # 0.2 达标瞬间锁利（已移除 48h 强制冷静锁定期）：首次跨入 goal_achieved 且扣减预估平仓成本后仍稳过目标线时，全平并撤销在途挂单锁住利润
+        goal_flattened_symbols: set[str] = set()
         if current_playbook is not None:
             cur_posture_now = str(capital_snapshot.get("capital_posture") or "")
             prev_posture_now = str(current_playbook.capital_plan.capital_posture or "")
             if cur_posture_now == "goal_achieved" and prev_posture_now != "goal_achieved":
-                if bool(self._trader_cfg.get("flattenOnGoalAchieved", True)) and self._execution_mode != "shadow":
-                    if hasattr(account, "get_all_positions"):
-                        for open_pos in list(account.get_all_positions() or []):
+                open_positions = (
+                    [
+                        p
+                        for p in list(account.get_all_positions() or [])
+                        if float(getattr(p, "quantity", 0) or 0.0) > 0
+                        and str(getattr(p, "symbol", "") or "").strip()
+                    ]
+                    if hasattr(account, "get_all_positions")
+                    else []
+                )
+                prices_map = getattr(snapshot, "prices", None) or {}
+                est_close_cost = 0.0
+                for open_pos in open_positions:
+                    p_qty = float(getattr(open_pos, "quantity", 0) or 0.0)
+                    p_sym = str(getattr(open_pos, "symbol", "") or "").upper()
+                    p_px = float(
+                        prices_map.get(p_sym)
+                        or getattr(open_pos, "mark_price", 0)
+                        or getattr(open_pos, "entry_price", 0)
+                        or 0.0
+                    )
+                    if p_qty > 0 and p_px > 0:
+                        est_close_cost += p_qty * p_px * 0.0010
+                init_cap_g = float(capital_snapshot.get("initial_capital_usdt") or 0.0)
+                target_prof_g = float(capital_snapshot.get("target_profit_usdt") or 0.0)
+                cur_eq_g = float(capital_snapshot.get("current_equity_usdt") or 0.0)
+                net_goal_cleared = (
+                    not open_positions
+                    or target_prof_g <= 0
+                    or init_cap_g <= 0
+                    or (cur_eq_g - est_close_cost) >= (init_cap_g + target_prof_g)
+                )
+                if net_goal_cleared:
+                    if bool(self._trader_cfg.get("flattenOnGoalAchieved", True)) and self._execution_mode != "shadow":
+                        for open_pos in open_positions:
                             p_qty = float(getattr(open_pos, "quantity", 0) or 0.0)
                             p_sym = str(getattr(open_pos, "symbol", "") or "").upper()
                             p_side = str(getattr(open_pos, "side", "long") or "long").lower()
                             if p_qty > 0 and p_sym:
+                                goal_flattened_symbols.add(p_sym)
                                 decisions.append({
                                     "action": "close_long" if p_side == "long" else "close_short",
                                     "symbol": p_sym,
@@ -643,30 +677,32 @@ class PlaybookCoordinator:
                                     "reason": "[达标瞬间铁律] 账户已达成 100% 阶段盈利目标，立即全平锁利",
                                     "source": "playbook_goal_lockout",
                                 })
-                    already_cxl = {str(d.get("order_id") or "") for d in decisions if d.get("action") == "cancel_order"}
-                    for r_p in current_playbook.action_plans:
-                        if r_p.status == "order_resting" and r_p.resting_order_id and str(r_p.resting_order_id) not in already_cxl:
-                            decisions.append({
-                                "action": "cancel_order",
-                                "symbol": r_p.symbol,
-                                "order_id": str(r_p.resting_order_id),
-                                "plan_id": r_p.plan_id,
-                                "reason": "[达标瞬间铁律] 阶段盈利已达标，撤销在途预挂单锁利",
-                                "source": "playbook_goal_lockout",
-                            })
-                            r_p.status = "voided"
-                            r_p.resting_order_id = None
-                            r_p.status_reason = "阶段盈利已达标，达标铁律自动撤单锁利"
-                            playbook_dirty = True
-                events.append({
-                    "type": "goal_achieved_lockout_activated",
-                    "cooldown_hours": 0,
-                    "cooldown_until": None,
-                    "firewall_locked_usdt": capital_snapshot.get("firewall_locked_usdt"),
-                })
+                        already_cxl = {str(d.get("order_id") or "") for d in decisions if d.get("action") == "cancel_order"}
+                        for r_p in current_playbook.action_plans:
+                            if r_p.status == "order_resting" and r_p.resting_order_id and str(r_p.resting_order_id) not in already_cxl:
+                                decisions.append({
+                                    "action": "cancel_order",
+                                    "symbol": r_p.symbol,
+                                    "order_id": str(r_p.resting_order_id),
+                                    "plan_id": r_p.plan_id,
+                                    "reason": "[达标瞬间铁律] 阶段盈利已达标，撤销在途预挂单锁利",
+                                    "source": "playbook_goal_lockout",
+                                })
+                                r_p.status = "voided"
+                                r_p.resting_order_id = None
+                                r_p.status_reason = "阶段盈利已达标，达标铁律自动撤单锁利"
+                                playbook_dirty = True
+                    events.append({
+                        "type": "goal_achieved_lockout_activated",
+                        "cooldown_hours": 0,
+                        "cooldown_until": None,
+                        "firewall_locked_usdt": capital_snapshot.get("firewall_locked_usdt"),
+                    })
 
         # 1. 处理 0 延迟自动保护动作（TP1 减仓移保本 / TP2 全平，仅在未托管交易所原生 OCO 时触发）
         for act in watcher_res.auto_actions:
+            if str(act.get("symbol") or "").upper() in goal_flattened_symbols:
+                continue
             decision = self._build_auto_exit_decision(act, current_playbook)
             risk_eval = self.risk_kernel.evaluate(decision, account, getattr(snapshot, "prices", None) or {})
             if risk_eval.approved and risk_eval.approved_decision:
@@ -2171,6 +2207,21 @@ class PlaybookCoordinator:
         act: Dict[str, Any],
         playbook: Optional[TradingPlaybook],
     ) -> Dict[str, Any]:
+        if str(act.get("action") or "").lower() == "update_protection":
+            return {
+                "action": "update_protection",
+                "symbol": act["symbol"],
+                "direction": act.get("direction"),
+                "stop_loss_price": act.get("stop_loss_price"),
+                "take_profit_price": act.get("take_profit_price"),
+                "execution_role": "playbook_trailing_sl",
+                "reason": act.get("reason") or "PlaybookWatcher 动态追踪止损更新",
+                "source": "playbook_watcher",
+                "auto_action_kind": act.get("kind") or "trailing_stop_update",
+                "plan_id": act.get("plan_id"),
+                "playbook_id": playbook.playbook_id if playbook else None,
+                "playbook_version": playbook.version if playbook else None,
+            }
         return {
             "action": act["action"],
             "symbol": act["symbol"],
@@ -2499,7 +2550,17 @@ class PlaybookCoordinator:
             return None
 
         action = "open_long" if plan.direction == "long" else "open_short"
-        tp_target = plan.tp3_price or plan.tp2_price or plan.tp1_price
+        dynamic_tp2 = bool(
+            self._sniper_mode
+            and self._trader_cfg.get("dynamicTp2Trailing", True)
+            and plan.tp2_price is not None
+            and plan.tp3_price is None
+        )
+        tp_target = (
+            PlaybookWatcher._compute_dynamic_safety_tp(plan.direction, ref_price, float(plan.tp2_price))
+            if (dynamic_tp2 and plan.tp2_price is not None)
+            else (plan.tp3_price or plan.tp2_price or plan.tp1_price)
+        )
         use_limit = (force_limit_price is not None and force_limit_price > 0) or (plan.order_type == "limit")
         resolved_limit_px = (
             float(force_limit_price)
@@ -2552,6 +2613,7 @@ class PlaybookCoordinator:
                 "tp2_price": plan.tp2_price,
                 "tp2_close_ratio": plan.tp2_close_ratio,
                 "tp3_price": plan.tp3_price,
+                "dynamic_tp2_trailing": dynamic_tp2,
                 "invalidation_price": plan.invalidation_price,
             },
         }

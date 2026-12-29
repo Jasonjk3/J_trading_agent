@@ -7,7 +7,7 @@ K线数据获取器
 import asyncio
 from decimal import Decimal
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Iterable, List, Dict, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from models.inner_models.backtest_model import HistoricalKlineModel
@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lib.okx.symbol_utils import normalize_okx_symbol
 from app.v1.crud.backtest_crud import (
     get_klines,
+    get_kline_timestamps,
     batch_create_klines,
     count_klines,
     get_latest_kline,
@@ -95,6 +96,67 @@ class KlineFetcher:
     def _interval_seconds(self, interval: str) -> int:
         return self.INTERVAL_SECONDS.get(interval, 900)
 
+    @staticmethod
+    def _to_naive_dt(value: datetime) -> datetime:
+        """统一转为库内使用的 naive 本地时间口径。"""
+        if value.tzinfo is not None:
+            return value.astimezone().replace(tzinfo=None)
+        return value
+
+    def _plan_missing_gap_segments(
+        self,
+        existing_timestamps: Iterable[datetime],
+        start_time: datetime,
+        end_time: datetime,
+        interval_seconds: int,
+        max_merge_gap_bars: int = 2,
+    ) -> List[Tuple[datetime, datetime]]:
+        """逐时间戳精准扫描缺失点并聚合成连续缺失段（两端均包含）。"""
+        start = self._to_naive_dt(start_time)
+        end = self._to_naive_dt(end_time)
+        if interval_seconds <= 0 or end < start:
+            return []
+
+        expected_count = int((end - start).total_seconds() // interval_seconds) + 1
+        if expected_count <= 0:
+            return []
+
+        existing_set = {self._to_naive_dt(ts) for ts in existing_timestamps}
+        bar_delta = timedelta(seconds=interval_seconds)
+        merge_span = timedelta(seconds=(max(0, max_merge_gap_bars) + 1) * interval_seconds)
+
+        segments: List[Tuple[datetime, datetime]] = []
+        seg_start: Optional[datetime] = None
+        seg_end: Optional[datetime] = None
+
+        for index in range(expected_count):
+            ts = start + timedelta(seconds=index * interval_seconds)
+            if ts not in existing_set:
+                if seg_start is None:
+                    seg_start = ts
+                    seg_end = ts
+                elif seg_end is not None and ts - seg_end <= bar_delta:
+                    seg_end = ts
+                else:
+                    segments.append((seg_start, seg_end))
+                    seg_start = ts
+                    seg_end = ts
+
+        if seg_start is not None and seg_end is not None:
+            segments.append((seg_start, seg_end))
+
+        if len(segments) <= 1:
+            return segments
+
+        merged: List[Tuple[datetime, datetime]] = [segments[0]]
+        for cur_start, cur_end in segments[1:]:
+            prev_start, prev_end = merged[-1]
+            if cur_start - prev_end <= merge_span:
+                merged[-1] = (prev_start, cur_end)
+            else:
+                merged.append((cur_start, cur_end))
+        return merged
+
     def _is_cache_sufficient(
         self,
         existing_count: int,
@@ -156,43 +218,67 @@ class KlineFetcher:
         symbol: str,
         interval: str,
         start_time: datetime,
-        end_time: datetime
+        end_time: datetime,
+        strict_continuous: bool = False,
     ) -> int:
         """
         获取并存储K线数据（有缓存时跳过 API；不足时按缺口增量补拉）。
-        
+
         Args:
             session: 数据库会话
             symbol: 交易对，如 "BTCUSDT" 或 "BTC-USDT"
             interval: K线周期
             start_time: 开始时间
             end_time: 结束时间
-            
+            strict_continuous: 是否启用逐时间戳精准缺口扫描（正式回测启用）
+
         Returns:
             int: 新增的K线数量
         """
         symbol = _normalize_db_symbol(symbol)
         interval_seconds = self._interval_seconds(interval)
-        expected_count = max(1, int((end_time - start_time).total_seconds() / interval_seconds))
+        norm_start = self._to_naive_dt(start_time)
+        norm_end = self._to_naive_dt(end_time)
 
-        existing_count = await count_klines(
-            session, self.exchange, symbol, interval, start_time, end_time
-        )
-        latest = await get_latest_kline(session, self.exchange, symbol, interval)
-        earliest = await get_earliest_kline(
-            session, self.exchange, symbol, interval, start_time, end_time
-        )
-
-        segments = self._plan_fetch_segments(
-            start_time, end_time, interval_seconds,
-            existing_count, expected_count, latest, earliest,
-        )
-        if not segments:
-            logger.info(
-                f"K线缓存命中: {symbol} {interval} "
-                f"{existing_count}/{expected_count}, latest={getattr(latest, 'timestamp', None)}"
+        if strict_continuous and interval != "1M":
+            existing_timestamps = await get_kline_timestamps(
+                session, self.exchange, symbol, interval, norm_start, norm_end
             )
-            return 0
+            segments = self._plan_missing_gap_segments(
+                existing_timestamps, norm_start, norm_end, interval_seconds
+            )
+            if not segments:
+                logger.info(
+                    f"K线连续性校验命中缓存(100%): {symbol} {interval} "
+                    f"[{norm_start.isoformat()} ~ {norm_end.isoformat()}], "
+                    f"existing={len(existing_timestamps)}"
+                )
+                return 0
+            logger.info(
+                f"K线连续性扫描发现 {len(segments)} 个缺口段: {symbol} {interval}"
+            )
+        else:
+            expected_count = max(
+                1, int((norm_end - norm_start).total_seconds() / interval_seconds)
+            )
+            existing_count = await count_klines(
+                session, self.exchange, symbol, interval, norm_start, norm_end
+            )
+            latest = await get_latest_kline(session, self.exchange, symbol, interval)
+            earliest = await get_earliest_kline(
+                session, self.exchange, symbol, interval, norm_start, norm_end
+            )
+
+            segments = self._plan_fetch_segments(
+                norm_start, norm_end, interval_seconds,
+                existing_count, expected_count, latest, earliest,
+            )
+            if not segments:
+                logger.info(
+                    f"K线缓存命中: {symbol} {interval} "
+                    f"{existing_count}/{expected_count}, latest={getattr(latest, 'timestamp', None)}"
+                )
+                return 0
 
         market_service = await self._get_market_service()
         if not market_service:
@@ -227,20 +313,53 @@ class KlineFetcher:
         start_time: datetime,
         end_time: datetime,
     ) -> int:
-        """从交易所分页拉取一个时间区间并写入库。"""
-        all_klines: List[Dict] = []
-        current_end = end_time
+        """从交易所分页拉取一个时间区间（两端均包含）并写入库。"""
+        norm_start = self._to_naive_dt(start_time)
+        norm_end = self._to_naive_dt(end_time)
+        interval_seconds = max(1, self._interval_seconds(db_interval))
+        expected_bars = max(
+            1, int((norm_end - norm_start).total_seconds() // interval_seconds) + 1
+        )
+        max_pages = max(10, (expected_bars // 80) + 10)
+        start_ms = int(norm_start.timestamp() * 1000)
+
+        dedup_by_ts: Dict[datetime, Dict] = {}
+        # OKX after 为严格小于语义，起始偏移 +1ms 确保包含 end_time 当根 K 线
+        current_end = norm_end + timedelta(milliseconds=1)
+        use_history = False
+        pages = 0
 
         try:
-            while current_end > start_time:
+            while current_end > norm_start and pages < max_pages:
+                pages += 1
                 after_ts = str(int(current_end.timestamp() * 1000))
 
-                klines = await market_service.get_candlesticks(
-                    inst_id=okx_symbol,
-                    bar=okx_interval,
-                    after=after_ts,
-                    limit=300,
-                )
+                if use_history:
+                    klines = await market_service.get_history_candlesticks(
+                        inst_id=okx_symbol,
+                        bar=okx_interval,
+                        after=after_ts,
+                        limit=100,
+                    )
+                else:
+                    klines = await market_service.get_candlesticks(
+                        inst_id=okx_symbol,
+                        bar=okx_interval,
+                        after=after_ts,
+                        limit=300,
+                    )
+                    if not klines and hasattr(market_service, "get_history_candlesticks"):
+                        use_history = True
+                        logger.info(
+                            f"OKX /market/candles 返回空，自动回退 /market/history-candles: "
+                            f"{okx_symbol} {okx_interval} after={after_ts}"
+                        )
+                        klines = await market_service.get_history_candlesticks(
+                            inst_id=okx_symbol,
+                            bar=okx_interval,
+                            after=after_ts,
+                            limit=100,
+                        )
 
                 if not klines:
                     break
@@ -248,9 +367,9 @@ class KlineFetcher:
                 batch_oldest_ts = min(int(k[0]) for k in klines)
                 for kline in klines:
                     ts = datetime.fromtimestamp(int(kline[0]) / 1000)
-                    if ts < start_time:
+                    if ts < norm_start or ts > norm_end:
                         continue
-                    all_klines.append({
+                    dedup_by_ts[ts] = {
                         'exchange': self.exchange,
                         'symbol': db_symbol,
                         'interval': db_interval,
@@ -261,19 +380,28 @@ class KlineFetcher:
                         'close_price': Decimal(kline[4]),
                         'volume': Decimal(kline[5]),
                         'quote_volume': Decimal(kline[6]) if len(kline) > 6 else None,
-                    })
+                    }
 
-                if batch_oldest_ts <= int(start_time.timestamp() * 1000):
+                if batch_oldest_ts <= start_ms:
                     break
 
-                current_end = datetime.fromtimestamp(batch_oldest_ts / 1000)
+                next_end = datetime.fromtimestamp(batch_oldest_ts / 1000)
+                if next_end >= current_end:
+                    break
+
+                current_end = next_end
                 await asyncio.sleep(0.2)
 
-            if all_klines:
-                count = await batch_create_klines(session, all_klines)
+            if dedup_by_ts:
+                ordered_klines = [dedup_by_ts[k] for k in sorted(dedup_by_ts.keys())]
+                total_saved = 0
+                batch_size = 500
+                for idx in range(0, len(ordered_klines), batch_size):
+                    chunk = ordered_klines[idx:idx + batch_size]
+                    total_saved += await batch_create_klines(session, chunk)
                 await session.commit()
-                logger.info(f"保存 {db_symbol} K线数据: {count} 条")
-                return count
+                logger.info(f"保存 {db_symbol} K线数据: {total_saved} 条")
+                return total_saved
             return 0
 
         except Exception as e:
@@ -315,7 +443,8 @@ async def ensure_kline_data(
     symbols: List[str],
     interval: str,
     start_time: datetime,
-    end_time: datetime
+    end_time: datetime,
+    strict_continuous: bool = True,
 ) -> Dict[str, int]:
     """
     确保K线数据存在，如果不存在则从交易所获取
@@ -327,6 +456,7 @@ async def ensure_kline_data(
         interval: K线周期
         start_time: 开始时间
         end_time: 结束时间
+        strict_continuous: 是否启用逐时间戳精准缺口扫描（默认 True）
         
     Returns:
         Dict[str, int]: 每个交易对获取的数据数量
@@ -337,7 +467,12 @@ async def ensure_kline_data(
     for symbol in symbols:
         norm_symbol = _normalize_db_symbol(symbol)
         count = await fetcher.fetch_and_store_klines(
-            session, norm_symbol, interval, start_time, end_time
+            session,
+            norm_symbol,
+            interval,
+            start_time,
+            end_time,
+            strict_continuous=strict_continuous,
         )
         result[symbol] = count
     

@@ -702,6 +702,8 @@ class ActionPlanItem(BaseModel):
     breakeven_moved: bool = False
     tp1_executed_at: Optional[datetime] = None
     tp2_executed_at: Optional[datetime] = None
+    tp2_trailing_activated: bool = False
+    last_trailing_sl_bar_ts: Optional[datetime] = None
     closed_at: Optional[datetime] = None
     closed_price: Optional[float] = None
     realized_pnl: Optional[float] = None

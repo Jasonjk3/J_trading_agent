@@ -274,6 +274,24 @@ class OkxMarketService:
             print(f"获取K线数据失败: {inst_id}, {e}")
             raise
 
+    async def get_history_candlesticks(self, inst_id: str, bar: str = "1m", before: str = None,
+                                       after: str = None, limit: int = 100) -> List[List]:
+        """获取历史K线数据（GET /api/v5/market/history-candles，单页上限 100）。"""
+        try:
+            if not inst_id or not bar:
+                raise ValueError("inst_id和bar不能为空")
+
+            if limit > 100:
+                limit = 100
+
+            data = await self.api.get_history_candlesticks(inst_id, bar, before, after, limit)
+            print(f"获取历史K线数据成功: {inst_id}, 周期: {bar}, 数量: {len(data)}")
+            return data
+
+        except Exception as e:
+            print(f"获取历史K线数据失败: {inst_id}, {e}")
+            raise
+
     async def get_trades(self, inst_id: str, limit: int = 100) -> List[Dict]:
         """获取交易产品公共成交数据
         

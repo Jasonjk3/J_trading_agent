@@ -4706,6 +4706,7 @@ def test_sniper_mode_backtest_direct_limit_fill_zero_confirm_zero_postmortem():
             "traderConfig": {
                 "executionMode": "live",
                 "sniperMode": True,
+                "dynamicTp2Trailing": False,
                 "baseRiskPerTradePct": 2.0,
                 "enableAntiStopHuntBuffer": False,
                 "enableWebNewsForPlaybook": False,
@@ -6715,6 +6716,433 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
     assert dec is not None
     actual_loss_at_sl = float(dec["quantity"]) * (short_plan.stop_loss_price - 1458.95)
     assert actual_loss_at_sl <= 600.5, f"balanced market fill SL loss {actual_loss_at_sl:.2f}U must be <= 600U (6%)"
+
+    # 6) V8.3.1 回归护栏：
+    # 6a) 防飞离结构带追高 / 剩余 TP1 空间不足倒挂（复现 56e9cf14 第 9 笔 v22: zone=[1500,1522], TP1=1562, c=1561.85）
+    chase_long_plan = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="回踩1500-1522多",
+        direction="long",
+        trigger_type="zone_rejection",
+        entry_zone_low=1500.0,
+        entry_zone_high=1522.0,
+        order_type="market",
+        risk_pct_equity=6.0,
+        requested_leverage=3.0,
+        stop_loss_price=1474.0,
+        tp1_price=1562.0,
+        tp2_price=1638.0,
+        invalidation_price=1474.0,
+        created_at=t0,
+    )
+    chase_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=2),
+        prices={"ETHUSDT": Decimal("1561.85")},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": base_hist
+                + [
+                    _bar(t0, 1515.83, 1565.67, 1514.63, 1543.44, 1500.0),
+                    _bar(t0 + timedelta(hours=1), 1543.18, 1574.19, 1540.41, 1561.85, 1940.0),
+                ]
+            }
+        },
+        klines={},
+    )
+    ok_chase, _ = watcher._evaluate_zone_rejection_entry(chase_long_plan, chase_snap, t0 + timedelta(hours=2))
+    assert ok_chase is False
+
+    # 6b) 防缩量芝麻十字星误触发长上影（复现 56e9cf14 第 5 笔 v15: vol=0.40x, 振幅 9.17 U = 0.65%）
+    micro_short_plan = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="反抽阻力空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1378.0,
+        entry_zone_high=1414.0,
+        order_type="market",
+        risk_pct_equity=6.0,
+        requested_leverage=3.0,
+        stop_loss_price=1436.0,
+        tp1_price=1320.0,
+        tp2_price=1250.0,
+        invalidation_price=1436.0,
+        created_at=t0,
+    )
+    micro_doji_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1397.05")},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": base_hist + [_bar(t0, 1397.24, 1402.50, 1393.33, 1397.05, 400.0)]
+            }
+        },
+        klines={},
+    )
+    ok_micro, _ = watcher._evaluate_zone_rejection_entry(micro_short_plan, micro_doji_snap, t0 + timedelta(hours=1))
+    assert ok_micro is False
+
+
+def test_v8_4_dynamic_tp2_trailing_and_exhaustion_exit():
+    """验证 V8.4 0-Token TP1 后 4H 结构追踪止损 + TP2 动态利润地板延展 + 1H 右侧衰竭全平。"""
+    from backtest.virtual_account import VirtualAccount
+    from trader.playbook.cio_agent import PlaybookCIOAgent
+    from trader.playbook.coordinator import PlaybookCoordinator
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+    from trader.playbook.watcher import PlaybookWatcher
+    from trader.risk_kernel import RiskKernel
+
+    t0 = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
+    def _bar(ts: datetime, o: float, h: float, l: float, c: float, v: float = 1000.0) -> dict:
+        return {"timestamp": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+    cfg = {
+        "symbols": ["ETHUSDT"],
+        "tradingStyle": "balanced",
+        "initialCapital": 10000.0,
+        "maxLeverage": 10.0,
+        "traderConfig": {"sniperMode": True, "dynamicTp2Trailing": True},
+        "hardRiskPolicy": {"allowedSymbols": ["ETHUSDT"], "maxDrawdownPct": 20.0},
+    }
+    cio = PlaybookCIOAgent(llm=ScriptedCIOLLM({}), strategy_config=cfg)
+    coord = PlaybookCoordinator(
+        agent_id="ag-v84",
+        session_id="bt:v84",
+        store=InMemoryPlaybookStore(),
+        cio_agent=cio,
+        strategy_config=cfg,
+    )
+    plan = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="4H 回踩多",
+        direction="long",
+        trigger_type="zone_rejection",
+        entry_zone_low=1424.0,
+        entry_zone_high=1434.0,
+        order_type="market",
+        risk_pct_equity=6.0,
+        requested_leverage=4.0,
+        target_effective_leverage=3.0,
+        stop_loss_price=1390.0,
+        tp1_price=1472.0,
+        tp1_close_ratio=0.4,
+        move_sl_to_breakeven_on_tp1=True,
+        tp2_price=1498.0,
+        invalidation_price=1390.0,
+        created_at=t0,
+    )
+    pb = TradingPlaybook(
+        agent_id="ag-v84",
+        session_id="bt:v84",
+        version=1,
+        capital_plan=CapitalAllocationPlan(cash_reserve_pct=20.0, deployable_margin_usdt=8000.0, max_single_trade_risk_pct=6.0),
+        strategic_view=StrategicHorizonView(bias="bullish"),
+        tactical_view=TacticalHorizonView(regime="trend"),
+        action_plans=[plan],
+    )
+
+    # 1) _build_entry_decision 远端兜底止盈自动外延一倍波段（1429 -> 1498，wave=69 => safety=1567）
+    entry_snap = SimpleNamespace(timestamp=t0, prices={"ETHUSDT": Decimal("1429.0")}, klines={})
+    dec_entry = coord._build_entry_decision(
+        plan=plan,
+        playbook=pb,
+        snapshot=entry_snap,
+        account=_dummy_account(),
+        capital_snapshot={"current_equity_usdt": 10000.0, "available_balance_usdt": 10000.0},
+        confirm_reason="test",
+        override_order_type="market",
+    )
+    assert dec_entry is not None
+    assert dec_entry["take_profit_price"] == pytest.approx(1567.0, abs=1e-4)
+    assert dec_entry["trade_plan"]["dynamic_tp2_trailing"] is True
+    assert dec_entry["trade_plan"]["tp2_price"] == pytest.approx(1498.0, abs=1e-4)
+
+    # 构造持仓
+    acct = VirtualAccount(initial_capital=Decimal("10000"))
+    acct.open_long("ETHUSDT", Decimal("15"), Decimal("1429"), t0, leverage=Decimal("4"))
+    pos = acct.get_position("ETHUSDT")
+    pos.trade_plan = dict(dec_entry["trade_plan"])
+    plan.status = "in_position"
+    plan.entry_price = 1429.0
+    plan.entry_time = t0
+    plan.entry_quantity = 15.0
+    plan.current_stop_loss = 1390.0
+
+    watcher = PlaybookWatcher()
+
+    # 2) TP1 触达（1474）：减仓 40%，保本上移，tp2_price 保持远端兜底 1567（绝不封顶全平）
+    tp1_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=2),
+        prices={"ETHUSDT": Decimal("1474.0")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=1), open=1450.0, high=1475.0, low=1448.0, close=1474.0)},
+        multi_tf_klines={"ETHUSDT": {"1h": [_bar(t0 + timedelta(hours=1), 1450.0, 1475.0, 1448.0, 1474.0)], "4h": []}},
+        klines={},
+    )
+    res_tp1 = watcher.evaluate(
+        playbook=pb,
+        snapshot=tp1_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 10675.0},
+        now=t0 + timedelta(hours=2),
+        active_directives=[],
+        has_new_news=False,
+        trader_config=cfg["traderConfig"],
+    )
+    assert len(res_tp1.auto_actions) == 1
+    assert res_tp1.auto_actions[0]["kind"] == "tp1_partial_close"
+    assert res_tp1.auto_actions[0]["tp2_price"] == pytest.approx(1567.0, abs=0.02)
+    pb = res_tp1.updated_playbook
+    assert pb.action_plans[0].status == "tp1_hit"
+    assert pb.action_plans[0].current_stop_loss > 1429.0
+
+    # 3) TP1 后新收 4H 结构低点上抬 -> 发出 update_protection 棘轮上移止损（且 RiskKernel 放行）
+    hist_1h = [_bar(t0 - timedelta(hours=22 - i), 1430.0 + i * 2.0, 1434.0 + i * 2.0, 1428.0 + i * 2.0, 1432.0 + i * 2.0) for i in range(22)]
+    hist_1h.append(_bar(t0 + timedelta(hours=3), 1474.0, 1492.0, 1472.0, 1490.0))
+    bars_4h_up = [_bar(t0, 1430.0, 1492.0, 1462.0, 1490.0)]  # close_dt = t0 + 4h
+    trail_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=4),
+        prices={"ETHUSDT": Decimal("1490.0")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=3), open=1474.0, high=1492.0, low=1472.0, close=1490.0)},
+        multi_tf_klines={"ETHUSDT": {"1h": hist_1h, "4h": bars_4h_up}},
+        klines={},
+    )
+    res_trail = watcher.evaluate(
+        playbook=pb,
+        snapshot=trail_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 10900.0},
+        now=t0 + timedelta(hours=4),
+        active_directives=[],
+        has_new_news=False,
+        trader_config=cfg["traderConfig"],
+    )
+    upd_acts = [a for a in res_trail.auto_actions if a["kind"] == "trailing_stop_update"]
+    assert len(upd_acts) == 1
+    sl_after_4h = upd_acts[0]["stop_loss_price"]
+    assert sl_after_4h > pb.action_plans[0].current_stop_loss
+    assert sl_after_4h < 1490.0
+    rk = RiskKernel.from_strategy_config(cfg)
+    ev_upd = rk.evaluate(coord._build_auto_exit_decision(upd_acts[0], res_trail.updated_playbook), acct, {"ETHUSDT": Decimal("1490.0")})
+    assert ev_upd.approved
+    pb = res_trail.updated_playbook
+
+    # 4) 触达 TP2（1498 -> 拉升到 1540）：不直接全平，而是激活 tp2_trailing_activated 并瞬间抬锁至 TP2 地板（>= 1498*0.994 = 1489.01）
+    tp2_run_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=6),
+        prices={"ETHUSDT": Decimal("1540.0")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=5), open=1500.0, high=1545.0, low=1498.0, close=1540.0)},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": hist_1h + [_bar(t0 + timedelta(hours=5), 1500.0, 1545.0, 1498.0, 1540.0, 1800.0)],
+                "4h": bars_4h_up,
+            }
+        },
+        klines={},
+    )
+    res_tp2 = watcher.evaluate(
+        playbook=pb,
+        snapshot=tp2_run_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 11600.0},
+        now=t0 + timedelta(hours=6),
+        active_directives=[],
+        has_new_news=False,
+        trader_config=cfg["traderConfig"],
+    )
+    assert all(a["kind"] != "tp2_full_close" and a["kind"] != "tp2_dynamic_exit" for a in res_tp2.auto_actions)
+    assert res_tp2.updated_playbook.action_plans[0].tp2_trailing_activated is True
+    assert res_tp2.updated_playbook.action_plans[0].current_stop_loss >= round(1498.0 * 0.994, 4)
+    pb = res_tp2.updated_playbook
+
+    # 5) 激活 TP2 后出现 1H 放量长上影滞涨衰竭 -> 立即发出 tp2_dynamic_exit 右侧全平（trigger_price=None）
+    exh_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=7),
+        prices={"ETHUSDT": Decimal("1548.0")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=6), open=1545.0, high=1588.0, low=1542.0, close=1548.0)},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": hist_1h
+                + [
+                    _bar(t0 + timedelta(hours=5), 1500.0, 1545.0, 1498.0, 1540.0, 1800.0),
+                    _bar(t0 + timedelta(hours=6), 1545.0, 1588.0, 1542.0, 1548.0, 2200.0),
+                ],
+                "4h": bars_4h_up,
+            }
+        },
+        klines={},
+    )
+    res_exh = watcher.evaluate(
+        playbook=pb,
+        snapshot=exh_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 11700.0},
+        now=t0 + timedelta(hours=7),
+        active_directives=[],
+        has_new_news=False,
+        trader_config=cfg["traderConfig"],
+    )
+    exh_acts = [a for a in res_exh.auto_actions if a["kind"] == "tp2_dynamic_exit"]
+    assert len(exh_acts) == 1
+    assert exh_acts[0]["action"] == "close_long"
+    assert exh_acts[0]["trigger_price"] is None
+
+
+def test_v8_4_goal_achieved_fee_buffer_and_same_bar_dedup():
+    """验证 goal_achieved 达标全平扣减预估平仓手续费缓冲防擦边秒平，且与同拍 TP1 减仓自动去重防冲突。"""
+    from backtest.virtual_account import VirtualAccount
+    from trader.playbook.cio_agent import PlaybookCIOAgent
+    from trader.playbook.coordinator import PlaybookCoordinator
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+
+    async def exercise():
+        t0 = datetime(2026, 12, 18, 6, 0, tzinfo=timezone.utc)
+        cfg = {
+            "symbols": ["ETHUSDT"],
+            "tradingStyle": "balanced",
+            "initialCapital": 10000.0,
+            "targetProfit": {"type": "percentage", "value": 10.0},
+            "maxLeverage": 5.0,
+            "traderConfig": {
+                "sniperMode": True,
+                "flattenOnGoalAchieved": True,
+                "freezeTacticalReplanInPosition": True,
+                "enableWebNewsForPlaybook": False,
+                "enableVolatilityShockWakeup": False,
+                "tacticalReviewHours": 24,
+            },
+            "hardRiskPolicy": {"allowedSymbols": ["ETHUSDT"], "maxDrawdownPct": 32.0},
+        }
+        store = InMemoryPlaybookStore()
+        cio = PlaybookCIOAgent(
+            llm=ScriptedCIOLLM({
+                "draft": {
+                    "revision_summary": "达标边界观测",
+                    "capital_plan": {"cash_reserve_pct": 60.0, "deployable_margin_usdt": 4000.0, "max_single_trade_risk_pct": 6.0},
+                    "strategic_view": {"bias": "bearish"},
+                    "tactical_view": {"regime": "trend", "summary": "继续持有"},
+                    "action_plans": [],
+                    "wakeup_triggers": [],
+                }
+            }),
+            strategy_config=cfg,
+        )
+        coord = PlaybookCoordinator(
+            agent_id="ag-ga",
+            session_id="bt:ga",
+            store=store,
+            cio_agent=cio,
+            strategy_config=cfg,
+        )
+        plan = ActionPlanItem(
+            symbol="ETHUSDT",
+            scenario_group="ETHUSDT:sniper",
+            scenario_name="空单达标去重",
+            direction="short",
+            trigger_type="zone_rejection",
+            entry_zone_low=1490.0,
+            entry_zone_high=1500.0,
+            order_type="market",
+            risk_pct_equity=6.0,
+            requested_leverage=5.0,
+            stop_loss_price=1516.0,
+            tp1_price=1452.0,
+            tp1_close_ratio=0.4,
+            move_sl_to_breakeven_on_tp1=True,
+            tp2_price=1420.0,
+            invalidation_price=1516.0,
+            status="in_position",
+            entry_price=1491.4,
+            entry_time=t0,
+            entry_quantity=15.0,
+            current_stop_loss=1516.0,
+        )
+        pb = TradingPlaybook(
+            agent_id="ag-ga",
+            session_id="bt:ga",
+            version=1,
+            capital_plan=CapitalAllocationPlan(
+                capital_posture="profit_protection",
+                initial_capital_usdt=10000.0,
+                current_equity_usdt=10900.0,
+                available_balance_usdt=5000.0,
+                target_profit_usdt=1000.0,
+                target_profit_pct=10.0,
+                cash_reserve_pct=40.0,
+                deployable_margin_usdt=5000.0,
+                max_single_trade_risk_pct=6.0,
+            ),
+            strategic_view=StrategicHorizonView(bias="bearish"),
+            tactical_view=TacticalHorizonView(regime="trend"),
+            action_plans=[plan],
+        )
+        await store.save_playbook(pb)
+
+        # Case A: 账面刚摸 11,005（未扣平仓成本 $21.58，平后净值仅 $10,983 < $11,000）-> 严禁擦边秒平！
+        acct_edge = VirtualAccount(initial_capital=Decimal("10000"))
+        acct_edge.open_short("ETHUSDT", Decimal("15"), Decimal("1491.4"), t0, leverage=Decimal("5"))
+        # 调高 balance 使 equity = 11005 @ price=1439 (uPnL ≈ +786)
+        acct_edge.update_positions_pnl({"ETHUSDT": Decimal("1439")})
+        acct_edge.balance += Decimal("11005") - acct_edge.equity
+        acct_edge.update_positions_pnl({"ETHUSDT": Decimal("1439")})
+        snap_edge = SimpleNamespace(
+            timestamp=t0 + timedelta(hours=2),
+            prices={"ETHUSDT": Decimal("1439")},
+            current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=1), open=1470.0, high=1472.0, low=1438.0, close=1439.0)},
+            multi_tf_klines={},
+            klines={},
+        )
+        # 确保 tp1/tp2 不干扰 Case A（保持 tp2 < tp1 满足短单校验）
+        pb.action_plans[0].tp1_price = 1400.0
+        pb.action_plans[0].tp2_price = 1350.0
+        await store.save_playbook(pb)
+        out_edge = await coord.step(snapshot=snap_edge, account=acct_edge, now=t0 + timedelta(hours=2))
+        assert not any(d.get("source") == "playbook_goal_lockout" for d in out_edge.decisions)
+        assert not any(e.get("type") == "goal_achieved_lockout_activated" for e in out_edge.events)
+
+        # Case B: 独立新 store，账面稳达 11,050（扣预估平仓成本 ~$21.58 后仍 >= 11,000）且同拍触发 TP1(1452)
+        # -> 仅发射 close_short（playbook_goal_lockout），自动跳过同标的 reduce_short（tp1_partial_close）！
+        store_b = InMemoryPlaybookStore()
+        coord_b = PlaybookCoordinator(
+            agent_id="ag-ga",
+            session_id="bt:ga-b",
+            store=store_b,
+            cio_agent=cio,
+            strategy_config=cfg,
+        )
+        pb_b = pb.model_copy(deep=True)
+        pb_b.session_id = "bt:ga-b"
+        pb_b.action_plans[0].tp1_price = 1452.0
+        pb_b.action_plans[0].tp2_price = 1420.0
+        pb_b.action_plans[0].status = "in_position"
+        pb_b.capital_plan.capital_posture = "profit_protection"
+        await store_b.save_playbook(pb_b)
+        acct_clear = VirtualAccount(initial_capital=Decimal("10000"))
+        acct_clear.open_short("ETHUSDT", Decimal("15"), Decimal("1491.4"), t0, leverage=Decimal("5"))
+        acct_clear.update_positions_pnl({"ETHUSDT": Decimal("1439")})
+        acct_clear.balance += Decimal("11050") - acct_clear.equity
+        acct_clear.update_positions_pnl({"ETHUSDT": Decimal("1439")})
+        out_clear = await coord_b.step(snapshot=snap_edge, account=acct_clear, now=t0 + timedelta(hours=2))
+        assert [d["action"] for d in out_clear.decisions] == ["close_short"]
+        assert out_clear.decisions[0]["source"] == "playbook_goal_lockout"
+        assert any(e.get("type") == "goal_achieved_lockout_activated" for e in out_clear.events)
+
+    asyncio.run(exercise())
 
 
 

@@ -1041,6 +1041,29 @@ async def get_klines(
     return list(result.scalars().all())
 
 
+async def get_kline_timestamps(
+    session: AsyncSession,
+    exchange: str,
+    symbol: str,
+    interval: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> List[datetime]:
+    """轻量查询指定区间内已有 K 线时间戳（不设 10000 条截断限制）。"""
+    query = select(HistoricalKlineModel.timestamp).where(
+        and_(
+            HistoricalKlineModel.exchange == exchange,
+            _kline_symbol_condition(symbol),
+            HistoricalKlineModel.interval == interval,
+            HistoricalKlineModel.timestamp >= start_time,
+            HistoricalKlineModel.timestamp <= end_time,
+        )
+    ).order_by(HistoricalKlineModel.timestamp)
+
+    result = await session.execute(query)
+    return list(result.scalars().all())
+
+
 async def get_latest_kline(
     session: AsyncSession,
     exchange: str,

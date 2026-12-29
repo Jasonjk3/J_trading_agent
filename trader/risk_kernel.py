@@ -248,7 +248,7 @@ class RiskKernel:
         prices: Dict[str, Any],
     ) -> RiskEvaluation:
         action = str(decision.get("action") or "hold").lower()
-        if action in {"hold", "system_error"}:
+        if action in {"hold", "system_error", "update_protection"}:
             return RiskEvaluation(
                 status="approved",
                 approved_decision=dict(decision),

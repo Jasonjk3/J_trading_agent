@@ -1065,6 +1065,7 @@ class BacktestRunner:
                         interval=interval_str,
                         start_time=fetch_start,
                         end_time=backtest_runtime["end_time"],
+                        strict_continuous=True,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1641,7 +1642,8 @@ async def run_backtest_task(backtest_id: str, db, *, resume: bool = False):
                     symbols=backtest_runtime["symbols"],
                     interval=interval_str,
                     start_time=fetch_start,
-                    end_time=backtest_runtime["end_time"]
+                    end_time=backtest_runtime["end_time"],
+                    strict_continuous=True,
                 )
             except Exception as e:
                 logger.warning(

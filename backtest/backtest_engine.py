@@ -1406,6 +1406,39 @@ class BacktestEngine:
                 if self.decision_log:
                     self.decision_log[-1]["execution_result"] = item["execution_result"]
                 continue
+            if act == "update_protection":
+                sym_u = str(item.get("symbol") or "").upper()
+                dir_u = str(item.get("direction") or "").lower()
+                new_sl_u = float(item.get("stop_loss_price") or 0.0)
+                new_tp_u = float(item.get("take_profit_price") or 0.0)
+                pos_u = self.account.get_position(sym_u)
+                updated_ok = False
+                if pos_u is not None and new_sl_u > 0 and (not dir_u or str(pos_u.side).lower() == dir_u):
+                    plan_dict = dict(pos_u.trade_plan or {})
+                    cur_sl_u = float(plan_dict.get("stop_loss_price") or 0.0)
+                    is_tighter = (
+                        (str(pos_u.side).lower() == "long" and (cur_sl_u <= 0 or new_sl_u > cur_sl_u))
+                        or (str(pos_u.side).lower() == "short" and (cur_sl_u <= 0 or new_sl_u < cur_sl_u))
+                    )
+                    if is_tighter:
+                        plan_dict["stop_loss_price"] = new_sl_u
+                        plan_dict["breakeven_moved"] = True
+                        if new_tp_u > 0:
+                            plan_dict["take_profit_price"] = new_tp_u
+                        pos_u.trade_plan = plan_dict
+                        updated_ok = True
+                item["execution_result"] = {
+                    "status": "updated" if updated_ok else "noop",
+                    "requestedAction": "update_protection",
+                    "finalAction": "update_protection",
+                    "stopLossPrice": new_sl_u if new_sl_u > 0 else None,
+                    "takeProfitPrice": new_tp_u if new_tp_u > 0 else None,
+                    "message": item.get("reason") or "更新保护止损",
+                }
+                self._record_decision(item, snapshot)
+                if self.decision_log:
+                    self.decision_log[-1]["execution_result"] = item["execution_result"]
+                continue
             self._record_decision(item, snapshot)
             trades_before = len(self.account.trades)
             await self._submit_or_execute_order(item, snapshot)
