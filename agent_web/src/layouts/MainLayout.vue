@@ -13,10 +13,10 @@
     >
       <div class="logo">
         <div class="logo-mark">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-            <path d="M12 2L2 7l10 5 10-5-10-5z" fill="#2563EB" />
-            <path d="M2 17l10 5 10-5" stroke="#2563EB" stroke-width="2" fill="none" />
-            <path d="M2 12l10 5 10-5" stroke="#2563EB" stroke-width="2" fill="none" />
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L2 7l10 5 10-5-10-5z" fill="#141416" />
+            <path d="M2 17l10 5 10-5" stroke="#141416" stroke-width="2" fill="none" />
+            <path d="M2 12l10 5 10-5" stroke="#141416" stroke-width="2" fill="none" />
           </svg>
         </div>
         <span class="logo-text">QuantTrader</span>
@@ -450,8 +450,8 @@ function handleCommand(cmd: string) {
   left: 0;
   bottom: 0;
   z-index: 500;
-  background: #FFFFFF;
-  border-right: 1px solid var(--color-border);
+  background: #F7F7F8;
+  border-right: 1px solid #EFEFF1;
   transition:
     width 0.24s cubic-bezier(0.2, 0, 0, 1),
     box-shadow 0.24s ease,
@@ -463,17 +463,17 @@ function handleCommand(cmd: string) {
 }
 
 .aside--floating {
-  box-shadow: 8px 0 28px rgba(15, 23, 42, 0.1), 1px 0 0 rgba(15, 23, 42, 0.04);
-  border-right-color: var(--color-border);
+  box-shadow: 8px 0 28px rgba(9, 9, 11, 0.08), 1px 0 0 rgba(9, 9, 11, 0.03);
+  border-right-color: #E4E4E7;
 }
 
 .logo {
-  height: 64px;
+  height: 54px;
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 0 18px;
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: 1px solid #EFEFF1;
   flex-shrink: 0;
   overflow: hidden;
 }
@@ -538,21 +538,14 @@ function handleCommand(cmd: string) {
 }
 
 .aside-menu :deep(.el-menu-item.is-active) {
-  background: var(--color-primary-ghost) !important;
-  color: var(--color-primary) !important;
+  background: #EAEAEF !important;
+  color: #111113 !important;
   font-weight: 600;
   position: relative;
 }
 .aside-menu :deep(.el-menu-item.is-active::before),
 .aside--collapsed .aside-menu :deep(.el-sub-menu.is-active > .el-sub-menu__title::before) {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: var(--color-primary);
+  display: none;
 }
 
 .aside-menu :deep(.el-menu-item .el-icon),
@@ -689,26 +682,26 @@ function handleCommand(cmd: string) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 24px;
-  height: 64px;
+  padding: 0 20px;
+  height: 54px;
   background: #FFFFFF;
-  border-bottom: 1px solid var(--color-border);
+  border-bottom: 1px solid #EFEFF1;
 }
 
 .header-left {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
 }
 
 .header-right {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
 }
 
 .username {
-  font-size: var(--font-size-body);
+  font-size: 13px;
   color: var(--color-text-secondary);
   font-weight: 500;
 }
@@ -717,19 +710,21 @@ function handleCommand(cmd: string) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
-  background: var(--color-primary);
+  background: #F1F1F3;
+  border: 1px solid #E4E4E7;
   cursor: pointer;
-  transition: box-shadow var(--transition-fast);
+  transition: background var(--transition-fast), border-color var(--transition-fast);
 }
 .avatar-wrap:hover {
-  box-shadow: var(--shadow-glow);
+  background: #E4E4E7;
+  border-color: #D4D4D8;
 }
 .avatar-icon {
-  font-size: 18px;
-  color: #fff;
+  font-size: 15px;
+  color: #27272A;
 }
 
 /* ---- 内容区 ---- */

@@ -138,6 +138,8 @@ class VirtualAccount:
         self.total_funding = Decimal('0')
         self.max_drawdown = Decimal('0')
         self.peak_equity = initial_capital
+        # 已实现净值高水位（不含未平仓盘中浮盈尖峰），专供硬风控回撤熔断判定，避免盈利单尾仓保本离场误触发熔断
+        self.peak_realized_equity = initial_capital
         
         # 权益历史（用于绘制曲线）
         self.equity_history: List[Dict] = []
@@ -148,6 +150,12 @@ class VirtualAccount:
         total_margin = sum(pos.margin_used for pos in self.positions.values())
         unrealized_pnl = sum(pos.unrealized_pnl for pos in self.positions.values())
         return self.balance + total_margin + unrealized_pnl
+
+    @property
+    def realized_equity(self) -> Decimal:
+        """已实现净值（可用余额 + 占用保证金，不含未兑现浮动盈亏）"""
+        total_margin = sum((pos.margin_used for pos in self.positions.values()), Decimal('0'))
+        return self.balance + total_margin
     
     @property
     def available_balance(self) -> Decimal:
@@ -168,10 +176,13 @@ class VirtualAccount:
             if symbol in prices:
                 position.update_unrealized_pnl(prices[symbol])
         
-        # 更新最大回撤
+        # 更新最大回撤（报表统计保留动态浮盈峰值；风控高水位仅随已实现净值抬升）
         current_equity = self.equity
         if current_equity > self.peak_equity:
             self.peak_equity = current_equity
+        cur_realized = self.realized_equity
+        if cur_realized > self.peak_realized_equity:
+            self.peak_realized_equity = cur_realized
         
         drawdown = (self.peak_equity - current_equity) / self.peak_equity * 100
         if drawdown > self.max_drawdown:
@@ -344,6 +355,10 @@ class VirtualAccount:
             funding_allocated=funding_allocated,
             leverage=execution_leverage,
         )
+        if trade_type == 'close':
+            cur_realized_after = self.realized_equity
+            if cur_realized_after > self.peak_realized_equity:
+                self.peak_realized_equity = cur_realized_after
         
         # 创建成交记录（全局主键，必须唯一，不可仅用模拟时间戳）
         if trade_type == 'open':

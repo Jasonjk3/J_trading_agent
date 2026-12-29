@@ -7,84 +7,39 @@
     ]"
     @click="clickable && $emit('focus', plan)"
   >
-    <!-- 顶部标题行 -->
+    <!-- 顶部单行：方向圆点 + 标的 + 单一克制状态标 -->
     <div class="plan-head">
       <div class="plan-head-left">
-        <span class="plan-dir-pill" :class="plan.direction === 'long' ? 'is-long' : 'is-short'">
-          {{ plan.direction === 'long' ? '多' : '空' }}
-        </span>
-        <strong class="plan-symbol">{{ plan.symbol }}</strong>
-        <span class="plan-status-pill" :class="`is-${plan.status}`">
-          {{ statusLabel(plan.status) }}
-        </span>
-        <span
-          v-if="deferredUntilText"
-          class="defer-pill"
-          :title="`AI 终审暂缓等待右侧确认（第 ${plan.entry_wait_count || 1} 次观察），在此之前零 Token 静默不追单`"
-        >
-          暂缓等确认 · {{ deferredUntilText }}
-        </span>
-        <span v-if="rrRatioText" class="rr-pill" title="综合盈亏比（按入场中值与止损计算）">
-          R:R {{ rrRatioText }}
+        <span class="plan-dir-dot" :class="plan.direction === 'long' ? 'is-long' : 'is-short'" />
+        <span class="plan-eyebrow">
+          {{ plan.direction === 'long' ? '做多限价' : '做空限价' }} · {{ plan.symbol }}
         </span>
       </div>
-
-      <div class="plan-head-actions" @click.stop>
-        <el-button
-          v-if="plan.status === 'watching' || plan.status === 'order_resting'"
-          size="small"
-          text
-          type="warning"
-          class="mini-op-btn"
-          @click="$emit('action', plan.plan_id, 'pause')"
-        >
-          {{ plan.status === 'order_resting' ? '撤单暂停' : '暂停' }}
-        </el-button>
-        <el-button
-          v-if="plan.status === 'paused'"
-          size="small"
-          text
-          type="success"
-          class="mini-op-btn"
-          @click="$emit('action', plan.plan_id, 'resume')"
-        >
-          恢复
-        </el-button>
-        <el-button
-          v-if="plan.status === 'watching' || plan.status === 'order_resting' || plan.status === 'paused'"
-          size="small"
-          text
-          type="danger"
-          class="mini-op-btn"
-          @click="$emit('action', plan.plan_id, 'void')"
-        >
-          {{ plan.status === 'order_resting' ? '撤单作废' : '撤销' }}
-        </el-button>
-      </div>
-    </div>
-
-    <!-- 情景名称 + 距现价实时距离 -->
-    <div class="plan-subhead">
-      <div class="plan-subhead-left">
-        <span
-          v-if="plan.sniper_grade"
-          class="sniper-grade-chip"
-          :class="`is-${plan.trend_alignment || 'with_macro'}`"
-          :title="plan.applied_risk_multiplier ? `三维仓位系数 ${plan.applied_risk_multiplier}×` : plan.sniper_grade"
-        >
-          {{ plan.sniper_grade }}
-        </span>
-        <span v-else-if="plan.goal_role" class="goal-role-chip">{{ plan.goal_role }}</span>
-        <span class="plan-scenario" :title="plan.scenario_name || plan.scenario_group">
-          {{ plan.scenario_name || plan.scenario_group }}
-        </span>
-      </div>
-      <span v-if="distanceBadge" class="dist-badge" :class="distanceBadge.tone">
-        {{ distanceBadge.text }}
+      <span class="plan-status-pill" :class="`is-${plan.status}`">
+        {{ statusLabel(plan.status) }}
       </span>
     </div>
 
-    <!-- 就地拦截 / 逾期告警条 -->
+    <!-- 主视觉焦点：大号入场区间 + 一行轻量距离/盈亏比（全卡仅展示一次） -->
+    <div class="plan-hero">
+      <div class="plan-hero-label">限价入场区间</div>
+      <div class="plan-hero-price">
+        {{ formatDynamicPrice(plan.entry_zone_low) }} – {{ formatDynamicPrice(plan.entry_zone_high) }}
+      </div>
+      <div class="plan-hero-meta">
+        <span v-if="distanceBadge">{{ distanceBadge.text }}</span>
+        <template v-if="distanceBadge && rrRatioText">
+          <span class="meta-dot">·</span>
+        </template>
+        <span v-if="rrRatioText">盈亏比 {{ rrRatioText }}</span>
+        <template v-if="deferredUntilText">
+          <span class="meta-dot">·</span>
+          <span>观察至 {{ deferredUntilText }}</span>
+        </template>
+      </div>
+    </div>
+
+    <!-- 仅真实执行受阻时展示轻量告警条 -->
     <div
       v-if="effectiveMissedNotice"
       class="missed-inline-strip"
@@ -96,33 +51,28 @@
       <span class="missed-inline-text">{{ effectiveMissedNotice.reason }}</span>
     </div>
 
-    <!-- 可视化价位梯度条（SL -> Entry -> TP1 -> TP2 + 实时现价标尺） -->
+    <!-- 极简价位轴 + 唯一一次止盈/TP1/止损读数 -->
     <div v-if="ladderGeom" class="ladder-wrap">
       <div class="ladder-track">
-        <!-- 止损风险区间 -->
         <div
           class="ladder-seg ladder-seg--risk"
           :style="{ left: `${ladderGeom.riskLeft}%`, width: `${ladderGeom.riskWidth}%` }"
         />
-        <!-- 止盈收益区间 -->
         <div
           class="ladder-seg ladder-seg--reward"
           :style="{ left: `${ladderGeom.rewardLeft}%`, width: `${ladderGeom.rewardWidth}%` }"
         />
-        <!-- 入场带 -->
         <div
           class="ladder-zone"
-          :style="{ left: `${ladderGeom.entryLeft}%`, width: `${Math.max(3, ladderGeom.entryWidth)}%` }"
+          :style="{ left: `${ladderGeom.entryLeft}%`, width: `${Math.max(4, ladderGeom.entryWidth)}%` }"
           title="计划入场区间"
         />
-        <!-- TP1 节点 -->
         <div
           v-if="ladderGeom.tp1Pct !== null"
           class="ladder-tick ladder-tick--tp1"
           :style="{ left: `${ladderGeom.tp1Pct}%` }"
           :title="`TP1: ${formatDynamicPrice(plan.tp1_price)}`"
         />
-        <!-- 实时现价锚点 -->
         <div
           v-if="ladderGeom.curPct !== null"
           class="ladder-pin"
@@ -131,97 +81,107 @@
         />
       </div>
       <div class="ladder-labels">
-        <span class="ll-left">{{ ladderGeom.leftLabel }}</span>
-        <span class="ll-mid">入场 {{ formatDynamicPrice(plan.entry_zone_low) }}-{{ formatDynamicPrice(plan.entry_zone_high) }}</span>
-        <span class="ll-right">{{ ladderGeom.rightLabel }}</span>
-      </div>
-    </div>
-
-    <!-- 4 格价位矩阵 -->
-    <div class="price-matrix" :class="{ 'is-compact': compact }">
-      <div class="pm-cell">
-        <span class="pm-label">入场区间</span>
-        <span class="pm-val">{{ formatDynamicPrice(plan.entry_zone_low) }}-{{ formatDynamicPrice(plan.entry_zone_high) }}</span>
-      </div>
-      <div class="pm-cell">
-        <span class="pm-label">硬止损</span>
-        <span class="pm-val text-loss">
-          {{ formatDynamicPrice(plan.current_stop_loss || plan.stop_loss_price) }}
+        <span class="ll-item" :class="plan.direction === 'long' ? 'is-loss' : 'is-profit'">
+          {{ ladderGeom.leftLabel }}
+        </span>
+        <span v-if="plan.tp1_price" class="ll-item is-profit">
+          TP1 {{ formatDynamicPrice(plan.tp1_price) }}
+        </span>
+        <span class="ll-item" :class="plan.direction === 'long' ? 'is-profit' : 'is-loss'">
+          {{ ladderGeom.rightLabel }}
           <span v-if="plan.breakeven_moved" class="be-chip">保本</span>
         </span>
       </div>
-      <div class="pm-cell">
-        <span class="pm-label">TP1 ({{ Math.round((plan.tp1_close_ratio || 0.5) * 100) }}%)</span>
-        <span class="pm-val text-profit">{{ formatDynamicPrice(plan.tp1_price) }}</span>
+    </div>
+    <div v-else class="fallback-levels">
+      <span class="text-loss">止损 {{ formatDynamicPrice(plan.current_stop_loss || plan.stop_loss_price) }}</span>
+      <span v-if="plan.tp1_price" class="text-profit">TP1 {{ formatDynamicPrice(plan.tp1_price) }}</span>
+      <span v-if="plan.tp2_price" class="text-profit">TP2 {{ formatDynamicPrice(plan.tp2_price) }}</span>
+    </div>
+
+    <!-- 2 列精简资金与盈亏预估 -->
+    <div class="plan-econ-grid">
+      <div class="econ-col">
+        <span class="econ-label">保证金 / 杠杆</span>
+        <span class="econ-val">
+          <template v-if="plan.estimated_margin_usdt != null">{{ formatEconUsdt(plan.estimated_margin_usdt) }} U · </template>
+          {{ plan.target_effective_leverage || plan.requested_leverage }}x
+        </span>
       </div>
-      <div class="pm-cell">
-        <span class="pm-label">TP2 目标</span>
-        <span class="pm-val text-profit">{{ formatDynamicPrice(plan.tp2_price) }}</span>
+      <div class="econ-col is-right">
+        <span class="econ-label">预计盈亏</span>
+        <span class="econ-val">
+          <template v-if="plan.estimated_profit_usdt != null">
+            <span class="text-profit">+{{ formatEconUsdt(plan.estimated_profit_usdt) }}</span>
+          </template>
+          <template v-if="plan.estimated_profit_usdt != null && plan.estimated_risk_usdt != null">
+            <span class="econ-sep">/</span>
+          </template>
+          <template v-if="plan.estimated_risk_usdt != null">
+            <span class="text-loss">-{{ formatEconUsdt(plan.estimated_risk_usdt) }} U</span>
+          </template>
+          <template v-if="plan.estimated_profit_usdt == null && plan.estimated_risk_usdt == null">
+            单笔风险 {{ plan.risk_pct_equity }}%
+          </template>
+        </span>
       </div>
     </div>
 
-    <!-- 目标盈利贡献核算条 -->
-    <div
-      v-if="plan.estimated_profit_usdt != null || plan.estimated_margin_usdt != null"
-      class="plan-econ-strip"
-    >
-      <span v-if="plan.estimated_margin_usdt != null">
-        保证金 <b>{{ formatEconUsdt(plan.estimated_margin_usdt) }}U</b>
-      </span>
-      <span v-if="plan.estimated_risk_usdt != null" class="text-loss">
-        止损 <b>-{{ formatEconUsdt(plan.estimated_risk_usdt) }}U</b>
-      </span>
-      <span v-if="plan.estimated_profit_usdt != null" class="text-profit">
-        预计赚 <b>+{{ formatEconUsdt(plan.estimated_profit_usdt) }}U</b>
-      </span>
-      <span
-        v-if="plan.goal_contribution_pct != null"
-        class="goal-contrib-pill"
-        :class="{ 'is-tiny': plan.goal_contribution_pct < 2 }"
-        title="按当前保证金预算、杠杆与 TP1/TP2 加权测算：该笔计划完整兑现后推进总目标盈利的百分比"
+    <!-- 底部极简交互行：左折叠依据 / 右轻操作 -->
+    <div class="plan-action-bar" @click.stop>
+      <button
+        v-if="plan.thesis || plan.cancel_if_price || plan.expires_at || plan.status_reason"
+        type="button"
+        class="rationale-toggle"
+        @click="thesisExpanded = !thesisExpanded"
       >
-        推进目标 +{{ plan.goal_contribution_pct.toFixed(1) }}%
+        {{ thesisExpanded ? '收起依据' : '查看依据' }}
+      </button>
+      <span v-else class="plan-exp-inline">
+        {{ plan.scenario_name || '' }}
       </span>
+
+      <div class="plan-head-actions">
+        <button
+          v-if="plan.status === 'watching' || plan.status === 'order_resting'"
+          type="button"
+          class="text-op-btn"
+          @click="$emit('action', plan.plan_id, 'pause')"
+        >
+          暂停
+        </button>
+        <button
+          v-if="plan.status === 'paused'"
+          type="button"
+          class="text-op-btn is-primary"
+          @click="$emit('action', plan.plan_id, 'resume')"
+        >
+          恢复
+        </button>
+        <button
+          v-if="plan.status === 'watching' || plan.status === 'order_resting' || plan.status === 'paused'"
+          type="button"
+          class="text-op-btn is-danger"
+          @click="$emit('action', plan.plan_id, 'void')"
+        >
+          {{ plan.status === 'order_resting' ? '撤单' : '撤销' }}
+        </button>
+      </div>
     </div>
 
-    <!-- 核心参数条 -->
-    <div class="meta-row">
-      <span>失效 <b>{{ formatDynamicPrice(plan.invalidation_price) }}</b></span>
-      <template v-if="plan.cancel_if_price">
-        <span>·</span>
-        <span title="未成交前行情先触达此价将自动撤单作废">踏空撤单 <b>{{ formatDynamicPrice(plan.cancel_if_price) }}</b></span>
-      </template>
-      <span>·</span>
-      <span>风险 <b>{{ plan.risk_pct_equity }}%</b></span>
-      <span>·</span>
-      <span><b>{{ plan.requested_leverage }}x</b></span>
-      <span v-if="plan.expires_at" class="meta-exp">
-        至 {{ formatShortTime(plan.expires_at) }}
-      </span>
-    </div>
-
-    <!-- 逻辑说明（紧凑模式默认折叠 2 行，点击可展开） -->
-    <template v-if="plan.thesis">
-      <p
-        class="plan-thesis"
-        :class="{ 'is-clamped': compact && !thesisExpanded }"
-        @click.stop="compact && (thesisExpanded = !thesisExpanded)"
-      >
-        {{ plan.thesis }}
-      </p>
-    </template>
-
-    <div v-if="plan.status_reason" class="plan-status-reason">
-      {{ plan.status_reason }}
-    </div>
-
-    <div v-if="!compact" class="plan-foot">
-      <span>
-        创建 {{ formatShortTime(plan.created_at || playbookAsOf) }}
-        <template v-if="plan.entry_time"> · 入场 {{ formatShortTime(plan.entry_time) }}</template>
-        <template v-else-if="plan.resting_order_placed_at"> · 挂单 {{ formatShortTime(plan.resting_order_placed_at) }}</template>
-      </span>
-      <span v-if="plan.closed_at">平仓 {{ formatShortTime(plan.closed_at) }}</span>
+    <!-- 按需展开的策略依据与有效期细节 -->
+    <div v-if="thesisExpanded" class="plan-detail-drawer" @click.stop>
+      <p v-if="plan.thesis" class="plan-thesis">{{ plan.thesis }}</p>
+      <div class="plan-detail-meta">
+        <span v-if="plan.cancel_if_price">未成交作废 {{ formatDynamicPrice(plan.cancel_if_price) }}</span>
+        <span v-if="plan.invalidation_price && Number(plan.invalidation_price) !== Number(plan.stop_loss_price)">
+          失效位 {{ formatDynamicPrice(plan.invalidation_price) }}
+        </span>
+        <span v-if="plan.expires_at">有效至 {{ formatShortTime(plan.expires_at) }}</span>
+      </div>
+      <div v-if="plan.status_reason" class="plan-status-reason">
+        {{ plan.status_reason }}
+      </div>
     </div>
   </div>
 </template>
@@ -260,12 +220,12 @@ const thesisExpanded = ref(false)
 
 function statusLabel(s: string): string {
   const map: Record<string, string> = {
-    watching: '守望待触发',
-    order_resting: '已挂限价单',
+    watching: '待触发',
+    order_resting: '已挂限价',
     paused: '已暂停',
-    confirming: '终审中',
-    in_position: '持仓执行中',
-    tp1_hit: 'TP1保本中',
+    confirming: '确认中',
+    in_position: '持仓中',
+    tp1_hit: 'TP1 已保本',
     completed: '已完成',
     invalidated: '已失效',
     expired: '已过期',
@@ -385,8 +345,8 @@ const ladderGeom = computed(() => {
     entryWidth: Math.abs(eHighPct - eLowPct),
     tp1Pct: tp1 && tp2 ? toPct(tp1) : null,
     curPct: cur > 0 ? toPct(cur) : null,
-    leftLabel: isLong ? `SL ${formatDynamicPrice(sl)}` : `TP ${formatDynamicPrice(target)}`,
-    rightLabel: isLong ? `TP ${formatDynamicPrice(target)}` : `SL ${formatDynamicPrice(sl)}`,
+    leftLabel: isLong ? `止损 ${formatDynamicPrice(sl)}` : `止盈 ${formatDynamicPrice(target)}`,
+    rightLabel: isLong ? `止盈 ${formatDynamicPrice(target)}` : `止损 ${formatDynamicPrice(sl)}`,
   }
 })
 </script>
@@ -394,22 +354,14 @@ const ladderGeom = computed(() => {
 <style scoped>
 .plan-card {
   border: 1px solid var(--color-border);
-  border-radius: 10px;
-  padding: 12px 14px;
+  border-radius: 14px;
+  padding: 16px 18px;
   background: #FFFFFF;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 13px;
+  box-shadow: var(--shadow-card);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  border-left: 3px solid transparent;
-}
-
-.plan-card.is-long {
-  border-left-color: #16A34A;
-}
-
-.plan-card.is-short {
-  border-left-color: #DC2626;
 }
 
 .plan-card.is-clickable {
@@ -417,18 +369,13 @@ const ladderGeom = computed(() => {
 }
 
 .plan-card.is-clickable:hover {
-  border-color: #93C5FD;
-  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.08);
+  border-color: #D4D4D8;
+  box-shadow: var(--shadow-card-hover);
 }
 
 .plan-card.is-focused {
-  border-color: #2563EB;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
-}
-
-.plan-card.is-compact {
-  padding: 10px 12px;
-  gap: 7px;
+  border-color: #141416;
+  box-shadow: 0 0 0 2px rgba(20, 20, 22, 0.08);
 }
 
 .plan-head {
@@ -439,318 +386,176 @@ const ladderGeom = computed(() => {
 }
 
 .plan-head-left {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
-.plan-dir-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 700;
+.plan-dir-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
-.plan-dir-pill.is-long {
-  background: #F0FDF4;
-  color: #15803D;
+.plan-dir-dot.is-long {
+  background: #16A34A;
 }
 
-.plan-dir-pill.is-short {
-  background: #FEF2F2;
-  color: #B91C1C;
+.plan-dir-dot.is-short {
+  background: #DC2626;
 }
 
-.plan-symbol {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--color-text-primary);
+.plan-eyebrow {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  letter-spacing: 0.02em;
 }
 
 .plan-status-pill {
   font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: #EFF6FF;
-  color: #1D4ED8;
-}
-
-.plan-status-pill.is-order_resting {
-  background: #D97706;
-  color: #FFFFFF;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #F4F4F5;
+  color: #27272A;
+  flex-shrink: 0;
 }
 
 .plan-status-pill.is-in_position,
 .plan-status-pill.is-tp1_hit {
-  background: #16A34A;
-  color: #FFFFFF;
+  background: #F0FDF4;
+  color: #15803D;
 }
 
 .plan-status-pill.is-paused {
-  background: #FEF3C7;
+  background: #FFFBEB;
   color: #B45309;
 }
 
 .plan-status-pill.is-invalidated,
 .plan-status-pill.is-voided,
 .plan-status-pill.is-expired {
-  background: #F1F5F9;
-  color: #64748B;
+  background: #F4F4F5;
+  color: #A1A1AA;
 }
 
-.confirm-mode-pill {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: #F5F3FF;
-  border: 1px solid #DDD6FE;
-  color: #6D28D9;
-}
-
-.defer-pill {
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: #EEF2FF;
-  border: 1px solid #C7D2FE;
-  color: #4338CA;
-  font-variant-numeric: tabular-nums;
-}
-
-.rr-pill {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #F8FAFC;
-  border: 1px solid var(--color-border);
-  color: var(--color-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.plan-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-
-.mini-op-btn {
-  padding: 2px 6px !important;
-  height: auto !important;
-  font-size: 11.5px !important;
-}
-
-.plan-subhead {
+.plan-hero {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 3px;
 }
 
-.plan-subhead-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.goal-role-chip {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #EEF2FF;
-  color: #4338CA;
-}
-
-.plan-econ-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: #F8FAFC;
-  border: 1px solid var(--color-border-light);
-  font-size: 11px;
-  color: var(--color-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.goal-contrib-pill {
-  margin-left: auto;
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #ECFDF5;
-  color: #047857;
-}
-
-.goal-contrib-pill.is-tiny {
-  background: #FEF3C7;
-  color: #B45309;
-}
-
-.plan-scenario {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dist-badge {
-  flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-variant-numeric: tabular-nums;
-}
-
-.dist-badge.is-normal {
-  background: #F1F5F9;
-  color: #475569;
-}
-
-.dist-badge.is-near {
-  background: #FFFBEB;
-  color: #D97706;
-}
-
-.dist-badge.is-hit {
-  background: #EFF6FF;
-  color: #1D4ED8;
-}
-
-.resting-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 5px 9px;
-  border-radius: 6px;
-  background: #FFFBEB;
-  border: 1px solid #FDE68A;
+.plan-hero-label {
   font-size: 11.5px;
-  color: #92400E;
+  color: var(--color-text-muted);
+}
+
+.plan-hero-price {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--color-text-primary);
+  letter-spacing: -0.03em;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
 
-.resting-badge {
-  background: #D97706;
-  color: #FFFFFF;
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
+.plan-hero-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
 }
 
-.resting-oid {
-  margin-left: auto;
-  color: #B45309;
-  font-size: 11px;
+.meta-dot {
+  color: #D4D4D8;
 }
 
 .missed-inline-strip {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 5px 8px;
-  border-radius: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
   background: #FFFBEB;
-  border: 1px solid #FDE68A;
-  font-size: 11px;
+  border: 1px solid #FEF3C7;
+  font-size: 11.5px;
   line-height: 1.4;
   color: #92400E;
 }
 
 .missed-inline-strip.is-critical {
   background: #FEF2F2;
-  border-color: #FECACA;
+  border-color: #FEE2E2;
   color: #991B1B;
 }
 
 .missed-inline-badge {
   flex-shrink: 0;
-  font-size: 10px;
-  font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: #D97706;
-  color: #FFFFFF;
-}
-
-.missed-inline-strip.is-critical .missed-inline-badge {
-  background: #DC2626;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 .missed-inline-text {
   word-break: break-word;
 }
 
-/* 可视化价位标尺 */
+/* 极简价位标尺 */
 .ladder-wrap {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  padding-top: 2px;
 }
 
 .ladder-track {
   position: relative;
-  height: 7px;
+  height: 6px;
   border-radius: 999px;
-  background: #F1F5F9;
+  background: #F1F1F3;
   overflow: visible;
 }
 
 .ladder-seg {
   position: absolute;
-  top: 1px;
-  height: 5px;
+  top: 0;
+  height: 6px;
   border-radius: 999px;
 }
 
 .ladder-seg--risk {
-  background: rgba(239, 68, 68, 0.25);
+  background: rgba(220, 38, 38, 0.22);
 }
 
 .ladder-seg--reward {
-  background: rgba(16, 185, 129, 0.28);
+  background: rgba(22, 163, 74, 0.24);
 }
 
 .ladder-zone {
   position: absolute;
   top: 0;
-  height: 7px;
-  border-radius: 3px;
-  background: #2563EB;
-  opacity: 0.78;
+  height: 6px;
+  border-radius: 999px;
+  background: #141416;
 }
 
 .ladder-tick {
   position: absolute;
   top: -1px;
   width: 2px;
-  height: 9px;
+  height: 8px;
   border-radius: 1px;
   transform: translateX(-50%);
 }
 
 .ladder-tick--tp1 {
-  background: #059669;
+  background: #16A34A;
 }
 
 .ladder-pin {
@@ -759,87 +564,161 @@ const ladderGeom = computed(() => {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: #0F172A;
-  border: 2px solid #FFFFFF;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.45);
+  background: #FFFFFF;
+  border: 2px solid #141416;
+  box-shadow: 0 1px 3px rgba(9, 9, 11, 0.25);
   transform: translate(-50%, -50%);
   z-index: 2;
 }
 
 .ladder-labels {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  font-size: 10.5px;
+  gap: 6px;
+  font-size: 11px;
   color: var(--color-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.ll-mid {
-  color: #1D4ED8;
-  font-weight: 600;
+.ll-item.is-profit {
+  color: #16A34A;
+  font-weight: 500;
 }
 
-/* 4格价位矩阵 */
-.price-matrix {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: #F8FAFC;
-  border: 1px solid var(--color-border-light);
-}
-
-.price-matrix.is-compact {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 10px;
-  padding: 7px 9px;
-}
-
-.pm-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pm-label {
-  font-size: 10.5px;
-  color: var(--color-text-muted);
-}
-
-.pm-val {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--color-text-primary);
-  font-variant-numeric: tabular-nums;
+.ll-item.is-loss {
+  color: #DC2626;
+  font-weight: 500;
 }
 
 .be-chip {
   font-size: 10px;
   padding: 0 4px;
-  border-radius: 3px;
-  background: #DCFCE7;
+  border-radius: 4px;
+  background: #F0FDF4;
   color: #15803D;
   margin-left: 3px;
 }
 
-.meta-row {
+.fallback-levels {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--color-text-muted);
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
-.meta-row b {
-  color: var(--color-text-secondary);
-  font-weight: 600;
+.plan-econ-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border-light);
+  font-variant-numeric: tabular-nums;
 }
 
-.meta-exp {
-  margin-left: auto;
+.econ-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.econ-col.is-right {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.econ-label {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.econ-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.econ-sep {
+  color: #D4D4D8;
+  margin: 0 4px;
+  font-weight: 400;
+}
+
+.plan-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border-light);
+}
+
+.rationale-toggle {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.rationale-toggle:hover {
+  color: var(--color-text-primary);
+}
+
+.plan-exp-inline {
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.text-op-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: color 0.14s ease, opacity 0.14s ease;
+}
+
+.text-op-btn:hover {
+  color: var(--color-text-primary);
+}
+
+.text-op-btn.is-primary {
+  color: #16A34A;
+}
+
+.text-op-btn.is-danger {
+  color: #DC2626;
+}
+
+.text-op-btn.is-danger:hover {
+  opacity: 0.78;
+}
+
+.plan-detail-drawer {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #FAFAFB;
+  border: 1px solid var(--color-border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .plan-thesis {
@@ -849,30 +728,21 @@ const ladderGeom = computed(() => {
   color: var(--color-text-secondary);
 }
 
-.plan-thesis.is-clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  cursor: pointer;
+.plan-detail-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .plan-status-reason {
   font-size: 11.5px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: #F8FAFC;
-  border: 1px solid var(--color-border-light);
   color: var(--color-text-secondary);
-}
-
-.plan-foot {
-  display: flex;
-  justify-content: space-between;
-  font-size: 11px;
-  color: var(--color-text-muted);
   padding-top: 4px;
-  border-top: 1px dashed var(--color-border-light);
+  border-top: 1px solid var(--color-border-light);
 }
 
 .text-profit {
@@ -881,28 +751,5 @@ const ladderGeom = computed(() => {
 
 .text-loss {
   color: #DC2626;
-}
-
-.sniper-grade-chip {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-.sniper-grade-chip.is-with_macro {
-  background: rgba(22, 163, 74, 0.12);
-  color: #15803D;
-}
-
-.sniper-grade-chip.is-range_boundary {
-  background: rgba(217, 119, 6, 0.12);
-  color: #B45309;
-}
-
-.sniper-grade-chip.is-counter_macro {
-  background: rgba(147, 51, 234, 0.12);
-  color: #7E22CE;
 }
 </style>

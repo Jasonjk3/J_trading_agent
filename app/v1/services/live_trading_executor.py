@@ -116,6 +116,7 @@ class LiveAccountSnapshot:
     positions: List[Dict[str, Any]]
     pending_orders: List[Dict[str, Any]] = field(default_factory=list)
     peak_equity: Decimal = Decimal("0")
+    peak_realized_equity: Optional[Decimal] = None
     klines: Dict[str, List[Any]] = field(default_factory=dict)
     multi_tf_klines: Dict[str, Dict[str, List[Any]]] = field(default_factory=dict)
     algo_orders: List[Dict[str, Any]] = field(default_factory=list)
@@ -166,6 +167,7 @@ class LiveAccount:
     positions: List[Dict[str, Any]]
     leverage: Decimal = Decimal("1")
     peak_equity: Optional[Decimal] = None
+    peak_realized_equity: Optional[Decimal] = None
     trades: Optional[List[Any]] = None
 
     def __post_init__(self):
@@ -285,6 +287,7 @@ class LiveTradingExecutor:
 
         # 运行时内存镜像（与 TraderLiveRuntimeModel 同步）
         self._peak_equity: Optional[Decimal] = None
+        self._peak_realized_equity: Optional[Decimal] = None
         self._initial_equity: Optional[Decimal] = None
         self._last_equity: Optional[Decimal] = None
         self._positions_meta: Dict[str, Dict[str, Any]] = {}
@@ -653,6 +656,15 @@ class LiveTradingExecutor:
                 )
             enriched_orders.append(odict)
 
+        total_upl_snap, _ = calc_unrealized_summary(positions_dicts)
+        realized_eq_snap = equity - total_upl_snap
+        if self._peak_realized_equity is None:
+            init_cap_r = _dec((self.agent.strategy_config or {}).get("initialCapital"), "0")
+            base_r = self._peak_equity if (not positions_dicts and self._peak_equity is not None) else Decimal("0")
+            self._peak_realized_equity = max(realized_eq_snap, base_r, init_cap_r)
+        elif realized_eq_snap > self._peak_realized_equity:
+            self._peak_realized_equity = realized_eq_snap
+
         should_persist = bool(maintain_orders) if persist_runtime is None else bool(persist_runtime)
         if session is not None and should_persist:
             await self.save_runtime_state(session)
@@ -663,6 +675,7 @@ class LiveTradingExecutor:
             equity=equity,
             available_balance=available,
             peak_equity=self._peak_equity or equity,
+            peak_realized_equity=self._peak_realized_equity,
             positions=positions_dicts,
             pending_orders=enriched_orders,
             klines=klines,
@@ -677,6 +690,7 @@ class LiveTradingExecutor:
             balance=snapshot.available_balance,
             equity=snapshot.equity,
             peak_equity=snapshot.peak_equity or snapshot.equity,
+            peak_realized_equity=snapshot.peak_realized_equity,
             positions=snapshot.positions,
             leverage=_dec((self.agent.strategy_config or {}).get("leverage", 1), "1"),
         )
@@ -2029,6 +2043,8 @@ class LiveTradingExecutor:
                 self._initial_equity = max(Decimal("0"), self._initial_equity + raw_delta)
                 shifted_peak = (self._peak_equity + raw_delta) if self._peak_equity is not None else current_equity
                 self._peak_equity = max(current_equity, shifted_peak)
+                if self._peak_realized_equity is not None:
+                    self._peak_realized_equity = max(Decimal("0"), self._peak_realized_equity + raw_delta)
                 logger.info(
                     f"[LiveTradingExecutor] 检测到空仓资金划转 ({prev_equity} -> {current_equity})，"
                     f"自动除权平移 initial_equity={self._initial_equity}"
@@ -2040,6 +2056,9 @@ class LiveTradingExecutor:
         period_profit = Decimal("0") if is_capital_transfer else raw_delta
         cumulative_profit = current_equity - self._initial_equity
         total_upl, upl_rate = calc_unrealized_summary(account_snapshot.positions)
+        realized_eq_now = current_equity - total_upl
+        if self._peak_realized_equity is None or realized_eq_now > self._peak_realized_equity:
+            self._peak_realized_equity = realized_eq_now
 
         await create_agent_profit_record(
             session=session,

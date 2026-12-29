@@ -881,9 +881,8 @@ def test_goal_achieved_instant_flatten_firewall_and_48h_cooldown_lockout():
         actions = [d["action"] for d in out.decisions]
         # 1. 立即发出 close_short 全平锁利！
         assert "close_short" in actions
-        # 2. 激活 48h 强制冷静期，新计划预挂限价单在冷静期内被完全阻断（无 open_short）！
-        assert "open_short" not in actions
-        assert out.playbook.goal_cooldown_until == t0 + timedelta(hours=48)
+        # 2. 48h 强制冷静锁定期已移除：goal_cooldown_until 保持 None，防火墙金额正常锁定
+        assert out.playbook.goal_cooldown_until is None
         assert out.playbook.capital_plan.firewall_locked_usdt >= 4000.0
         assert any(e.get("type") == "goal_achieved_lockout_activated" for e in out.events)
 

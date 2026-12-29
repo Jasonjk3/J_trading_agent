@@ -179,12 +179,12 @@ def _classify_candle_shape(bar: Tuple[float, float, float, float, float, Optiona
     upper_wick = h - max(o, c)
     lower_wick = min(o, c) - l
     body_ratio = body / total
-    if body_ratio <= 0.12:
-        return "doji"
     if upper_wick >= total * 0.50 and upper_wick >= body * 1.5:
         return "long_upper_wick"
     if lower_wick >= total * 0.50 and lower_wick >= body * 1.5:
         return "long_lower_wick"
+    if body_ratio <= 0.12:
+        return "doji"
     if body_ratio >= 0.65:
         return "strong_bull_body" if c >= o else "strong_bear_body"
     return "bull_candle" if c >= o else "bear_candle"
@@ -208,6 +208,10 @@ def summarize_timeframe_bars(
     r20_low = min(b[2] for b in recent20)
     r20_first = recent20[0][3]
     chg20 = round((ref_price - r20_first) / r20_first * 100.0, 2) if r20_first > 0 else 0.0
+
+    recent6 = bars[-6:]
+    r6_first = recent6[0][0] if recent6[0][0] > 0 else recent6[0][3]
+    chg6 = round((ref_price - r6_first) / r6_first * 100.0, 2) if r6_first > 0 else 0.0
 
     recent60 = bars[-60:]
     r60_high = max(b[1] for b in recent60)
@@ -241,20 +245,61 @@ def summarize_timeframe_bars(
             else:
                 ema_alignment = "mixed"
 
+    price_vs_ema50_pct = (
+        round((ref_price - ema50) / ema50 * 100.0, 2)
+        if ema50 and ema50 > 0
+        else None
+    )
+    momentum_structure = "insufficient_bars"
+    if ema20 is not None and ema50 is not None:
+        if ema20 < ema50:
+            if ref_price > ema20 and ref_price > ema50 and chg6 >= 1.5:
+                momentum_structure = "bullish_reclaim"
+            elif ref_price > ema20 * 1.005 and chg6 >= 1.0:
+                momentum_structure = "rebound_above_ema20"
+            elif ref_price < ema20:
+                momentum_structure = "bearish_trend"
+            else:
+                momentum_structure = "consolidation"
+        elif ema20 > ema50:
+            if ref_price < ema20 and ref_price < ema50 and chg6 <= -1.5:
+                momentum_structure = "bearish_breakdown"
+            elif ref_price < ema20 * 0.995 and chg6 <= -1.0:
+                momentum_structure = "pullback_below_ema20"
+            elif ref_price > ema20:
+                momentum_structure = "bullish_trend"
+            else:
+                momentum_structure = "consolidation"
+        else:
+            momentum_structure = "consolidation"
+
     rsi6 = _compute_rsi(closes, 6)
     rsi14 = _compute_rsi(closes, 14)
     atr14_raw = _compute_atr(bars, 14)
     atr14 = round(atr14_raw, 6) if atr14_raw is not None else None
     atr14_pct = round(atr14_raw / ref_price * 100.0, 3) if (atr14_raw is not None and ref_price > 0) else None
+    atr_dist_ema20 = (
+        round((ref_price - ema20) / atr14_raw, 2)
+        if (ema20 is not None and atr14_raw is not None and atr14_raw > 1e-12)
+        else None
+    )
 
     vol_ma20 = (sum(vols[-20:]) / len(vols[-20:])) if vols else 0.0
     vol_ratio = round(vols[-1] / vol_ma20, 2) if vol_ma20 > 1e-12 else None
+
+    recent_3_candles: List[str] = []
+    for b in bars[-3:]:
+        shape = _classify_candle_shape(b)
+        b_chg = round((b[3] - b[0]) / b[0] * 100.0, 2) if b[0] > 0 else 0.0
+        b_vr = round(b[4] / vol_ma20, 2) if (vol_ma20 > 1e-12 and b[4] > 0) else 1.0
+        recent_3_candles.append(f"{shape}(chg={b_chg:+.2f}%,vol={b_vr:.2f}x)")
 
     resistances, supports = _find_swing_levels(bars[-120:], window=3, max_levels=3)
 
     return {
         "bar_count": len(bars),
         "last_close": round(last_c, 6),
+        "change_6_bars_pct": chg6,
         "change_20_bars_pct": chg20,
         "recent_high_20": round(r20_high, 6),
         "recent_low_20": round(r20_low, 6),
@@ -264,8 +309,11 @@ def summarize_timeframe_bars(
         "ema50": ema50,
         "ema200": ema200,
         "ema_alignment": ema_alignment,
+        "momentum_structure": momentum_structure,
         "price_vs_ema20_pct": round((ref_price - ema20) / ema20 * 100.0, 2) if ema20 and ema20 > 0 else None,
+        "price_vs_ema50_pct": price_vs_ema50_pct,
         "price_vs_ema200_pct": round((ref_price - ema200) / ema200 * 100.0, 2) if ema200 and ema200 > 0 else None,
+        "atr_distance_from_ema20": atr_dist_ema20,
         "rsi6": rsi6,
         "rsi14": rsi14,
         "atr14": atr14,
@@ -274,6 +322,7 @@ def summarize_timeframe_bars(
         "swing_resistances": resistances,
         "swing_supports": supports,
         "last_candle_shape": _classify_candle_shape(bars[-1]),
+        "recent_3_candles": recent_3_candles,
     }
 
 

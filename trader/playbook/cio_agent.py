@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -41,6 +42,8 @@ from trader.playbook.schemas import (
     text_implies_right_side_confirmation,
 )
 from trader.playbook.sniper_sizing import (
+    STYLE_EFFECTIVE_LEVERAGE_BANDS,
+    STYLE_MAX_SINGLE_TRADE_LOSS_PCT,
     count_consecutive_losses_from_history,
     evaluate_sniper_3d_sizing,
     infer_1d_macro_trend,
@@ -113,6 +116,73 @@ def _summarize_positions(account: Any) -> List[Dict[str, Any]]:
             "trade_plan": getattr(pos, "trade_plan", None),
         })
     return out
+
+
+def _compute_same_direction_loss_streak(
+    recent_trade_outcomes: Optional[Sequence[Dict[str, Any]]] = None,
+    recent_post_mortems: Optional[Sequence[TradePostMortem]] = None,
+    recent_stop_outs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """统计最近连续同方向止损序列（用于防死多/死空锚定预警与旧偏见清零）。"""
+    streak_dir: Optional[str] = None
+    count = 0
+    stop_prices_rev: List[float] = []
+
+    if recent_trade_outcomes:
+        for rec in reversed(list(recent_trade_outcomes)):
+            raw_pnl = rec.get("realized_pnl") if rec.get("realized_pnl") is not None else (rec.get("pnl") or 0.0)
+            pnl = float(raw_pnl)
+            if pnl >= 0:
+                break
+            d = str(rec.get("direction") or rec.get("side") or "").strip().lower()
+            if d not in ("long", "short"):
+                continue
+            if streak_dir is None:
+                streak_dir = d
+            elif d != streak_dir:
+                break
+            count += 1
+            exit_px = float(rec.get("exit_price") or rec.get("closed_price") or 0.0)
+            if exit_px > 0:
+                stop_prices_rev.append(round(exit_px, 4))
+    elif recent_post_mortems:
+        ordered = sorted(list(recent_post_mortems), key=lambda r: _aware(r.created_at), reverse=True)
+        for r in ordered:
+            if r.outcome != "loss":
+                break
+            d = str(r.side or "").strip().lower()
+            if d not in ("long", "short"):
+                continue
+            if streak_dir is None:
+                streak_dir = d
+            elif d != streak_dir:
+                break
+            count += 1
+    elif recent_stop_outs:
+        for rec in reversed(list(recent_stop_outs)):
+            raw_pnl = rec.get("realized_pnl")
+            pnl = float(raw_pnl) if raw_pnl is not None else -1.0
+            if pnl >= 0:
+                break
+            d = str(rec.get("direction") or rec.get("side") or "").strip().lower()
+            if d not in ("long", "short"):
+                continue
+            if streak_dir is None:
+                streak_dir = d
+            elif d != streak_dir:
+                break
+            count += 1
+            exit_px = float(rec.get("exit_price") or rec.get("closed_price") or 0.0)
+            if exit_px > 0:
+                stop_prices_rev.append(round(exit_px, 4))
+
+    if count == 0 or streak_dir is None:
+        return None
+    return {
+        "direction": streak_dir,
+        "count": count,
+        "stop_prices": list(reversed(stop_prices_rev)),
+    }
 
 
 def _build_recent_performance_feedback(
@@ -653,24 +723,53 @@ class PlaybookCIOAgent:
         )
 
         if sniper_mode:
-            sniper_risk_hint = round(base_risk_pct, 2)
-            sniper_lev_hint = round(min(float(self.policy.max_leverage), max(float(self.policy.min_leverage), 5.0)), 1)
+            raw_style_cfg = self.strategy_config.get("tradingStyle")
+            active_style_raw = str(raw_style_cfg or "balanced").strip().lower()
+            style_loss_cap = (
+                STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(active_style_raw)
+                if raw_style_cfg
+                else None
+            )
+            sniper_risk_hint = round(
+                float(style_loss_cap if style_loss_cap is not None else base_risk_pct),
+                2,
+            )
+            style_prompt_map = {
+                "conservative": "保守风格（≤1x 实际杠杆，无附加杠杆 / 现货等价）",
+                "balanced": "平衡风格（0~5x 实际杠杆，A级5x / B级3.75x / C级2.5x）",
+                "aggressive": "激进风格（5~10x 实际杠杆，A级10x / B级7.5x / C级5x）",
+                "ultra_aggressive": f"超激进风格（≥20x 实际杠杆，上限≤{float(self.policy.max_leverage):g}x，高倍下硬止损必须严守预估强平线内侧）",
+            }
+            active_style_desc = style_prompt_map.get(active_style_raw, style_prompt_map["balanced"])
+            sniper_lev_hint = round(
+                min(
+                    float(self.policy.max_leverage),
+                    max(
+                        float(self.policy.min_leverage),
+                        20.0 if active_style_raw == "ultra_aggressive" else (10.0 if active_style_raw == "aggressive" else (5.0 if active_style_raw == "balanced" else 1.0)),
+                    ),
+                ),
+                1,
+            )
             system_prompt = (
                 "你是唯一顶级主脑交易员（4H+ 极简波段狙击模式）。你的全部任务只有一个：看清 1D 大周期气候与 4H 核心结构，输出一张干净、可执行、可直接挂上交易所的 4H+ 波段狙击卡（JSON）。\n"
                 "【第一性原理硬纪律】\n"
                 "1. 只做 4H/1D 级别大结构波段（目标自然赔率 >= 2.0R~3.0R，主流币常见 4%~8%+ 波段空间）。若当前仅在 1H 无序中轴震荡，必须输出 `action_plans: []`，只挂 0-2 条 4H 关键位 `wakeup_triggers` 等待，绝不强行开碎单！\n"
-                "2. 【1D×4H 顺逆共振三维仓位矩阵（引擎将按此做代码级确定性算仓）】\n"
-                "   每条 `action_plans` 必须诚实声明 `trend_alignment` 与 `macro_1d_trend`：\n"
-                "   - `with_macro`（A级·顺大势主浪，1D 与 4H 同向）：1.0× 基准风险、满上限杠杆、TP1 减 35%~40% 留尾仓吃 1D 主浪；\n"
-                "   - `range_boundary`（B级·大区间边界，1D 横盘震荡）：0.75× 基准风险、杠杆封顶 4x、TP1 减 50% 移保本；\n"
-                "   - `counter_macro`（C级·逆大势修复，如 1D 空头但 4H 上涨修复）：强制 <=0.5× 基准风险、杠杆封顶 3x、TP1 减 >=60% 快锁利移保本，且距 TP2 必须 >=2.0R；若账户已进入临门锁盈(>=80%)、已达标或回撤防御期，引擎会直接拦截逆势单。\n"
-                "   （注意：引擎会用 1D 真实 EMA 排列客观交叉核验，若 1D 与开仓方向相反会自动降级为 C 级半仓。）\n"
-                "3. 【0 套娃直挂执行与未成交作废价】\n"
-                "   - `pullback_zone` 计划制定后，引擎会**立即**按入场区间中值在交易所挂出 Maker 限价单（无盘中二次终审、无踏空追单）；震荡区间行情允许同一标的在上下沿同时挂出方向相反的双边限价单（如上沿挂空 + 下沿挂多，共享同一 `scenario_group` 并在任一侧成交后自动撤另一侧实现 OCO 互斥）；\n"
-                "   - 若希望继续保留上一版未成交的 `order_resting` 挂单，必须在 `action_plans` 中保留该挂单条目（引擎会自动识别同价原单续存、零撤单保留排队优先权）；仅当你明确要撤销在途挂单并空仓观望时，才输出 `action_plans: []`；\n"
-                "   - 止损 `stop_loss_price` 必须放在 4H 摆动池安全外侧并避开整百整数关口；\n"
-                "   - `tp1_price` 是“解锁免费保本彩票”的第一防守位：必须锚定第一道 4H 结构支撑/阻力，控制在 `1.0R ~ 1.35R`（严禁把 TP1 设在 `>1.5R` 导致盘中 `+1.2R` 浮盈无法移保本），真正 `2.5R ~ 4.0R` 高赔率全留给移保本后的尾仓 `tp2_price` 去博；\n"
-                "   - 强烈建议填写 `cancel_if_price`（未成交作废价）：例如挂空单等反弹至 1535，若价格未反弹就直接跌到 1450，则提前自动撤单作废，防止跌透后反抽时再盲目接单；注意 `cancel_if_price` 必须距现价至少 `>= 1.5 × 1H ATR`（锚定下一级 4H 关键结构），严禁在瀑布单边行情中贴着现价反复设过近的作废价或与 `cancel_if_price` 重叠的同向 `replan` 哨兵引发重复撤挂刷版；\n"
+                f"2. 【纯 AI 自主决策 × 纯物理资金底线（当前策略：{active_style_desc}）】\n"
+                "   - **交易判断权 100% 归你**：方向、是否博弈逆势大底/大顶、区间双边 OCO、以及具体的入场/止损/TP1/TP2 价位完全由你结合 1D/4H 结构、量能、衍生品拥挤度与消息面自主决定，引擎**不会**用滞后均线强行删单或擅自改写你的止盈止损结构位。\n"
+                "   - **引擎只负责 4 条纯物理资金底线**：① 按你诚实声明的 `trend_alignment`（A级 `with_macro` 满档 / B级 `range_boundary` 中档 / C级 `counter_macro` 下沿）与资金阶段自动映射账户实际杠杆与安全逐仓倍数；② 单笔最大亏损硬封顶（保守≤3% / 平衡≤6% / 激进≤10%，超限时优先柔降杠杆而不否决你的方向）；③ 高倍杠杆（≥10x）防爆仓止损校验（确保止损严格位于预估逐仓强平线内侧 80%）；④ 总回撤硬熔断保护。\n"
+                "   - **实战建议（软参考）**：顺大势主浪胜率通常高于逆势接飞刀，仅当出现清晰大周期强支撑/阻力、放量插针或底/顶背离共振时再轻仓博弈逆势 C 级单；高倍杠杆下请精准锚定有效结构止损、避开整百整数插针位，避免给出无意义的 4%~5% 过宽止损。\n"
+                "2.5 【反死多 / 死空锚定、防衰竭末端追单与逻辑自洽自检铁律】\n"
+                "   - **切勿迷信滞后均线排列**：急跌 V 反或急涨破位初期，`ema_alignment` 会滞后保持旧方向。每次决策前**必须**核对 `4h.momentum_structure`（`bullish_reclaim` / `bearish_breakdown` / `rebound_above_ema20` / `pullback_below_ema20`）、`price_vs_ema20_pct`、`price_vs_ema50_pct`、`change_6_bars_pct` 以及 `4h/1h.recent_3_candles`（最近 3 根 K 线量价形态序列）：若 4H 出现 `bullish_reclaim`（现价强势站回 EMA20 与 EMA50 上方且近 6 根大涨），即便 1D `ema_alignment` 仍为 `bearish_bias`，也必须正视逼空反转风险，严禁惯性机械做空；反之 `bearish_breakdown` 时严禁机械抄底。\n"
+                "   - **严防衰竭末端地板追空 / 天花板追多**：核对 `4h.atr_distance_from_ema20` 与 `1h.rsi6`：当 `4h.atr_distance_from_ema20 <= -2.0`（或 `price_vs_ema20_pct <= -5%`）且 `1h.rsi6 < 20`（或对称极度超买 `>= +2.0 ATR` / `+5%` 且 `1h.rsi6 > 80`）时，说明短线已严重乖离进入衰竭区，**严禁**为了防踏空把顺势单压在远离 4H EMA20 的地板/天花板位置盲接反转第一针！必须耐心等回抽至 4H EMA20 结构带用 `zone_rejection` 右侧确认，或空仓观望。\n"
+                "   - **同向连损必须清零旧偏见**：若 `recent_performance_feedback.same_direction_consecutive_losses.count >= 2` 或出现 `bias_reset_warning`，说明原方向判断已被市场连续证伪（例如空单止损价节节抬高），必须彻底放弃旧方向执念，优先空仓观望或基于最新 4H 结构重新独立判断。\n"
+                "   - **强制逻辑自洽**：**严禁**在 `summary`/`report_md` 中写出“原空头/多头结构已被突破失效”的同时，又在 `action_plans` 里继续挂原方向的摸顶空单或抄底多单！若原结构已失效，必须撤退观望（`action_plans: []`）或顺新结构切换方向。\n"
+                "3. 【0-Token 三类物理触发武器（按结构自主选用）与未成交作废价】\n"
+                "   - **`zone_rejection`（常规 4H 反抽/回踩推荐主力）**：你只需画出 4H/1H 结构带 `[entry_zone_low, entry_zone_high]`，本地哨兵在 **1H 收盘零 Token 校验右侧确认形态**（做空需刺入阻力带后收出长上影滞涨或阴线反包；做多需刺入支撑带后收出长下影企稳或阳线反包；放量自动降低形态门槛）后立即市价进场——**彻底避免盲接光头大阳/大阴飞刀，且自带区间容差避免差 0.2 U 踏空！**\n"
+                "   - **`breakout_above` / `breakdown_below`（强单边不回踩启动浪专用）**：当 4H 刚启动强单边（如 `bullish_reclaim` 放量阳包阴或瀑布破位）不给深回踩时，可选用突破触发——本地哨兵会等待 **1H 实体收盘站稳突破位且非长影假突破**后立即右侧切入，避免执着等 61.8% 深回撤连续踏空；\n"
+                "   - **`pullback_zone`（纯左侧 Maker 限价裸挂）**：计划制定后**立即**按入场区间中值在交易所挂出 Maker 限价单（支持震荡区间同 `scenario_group` 双向 OCO 互斥挂单），仅建议用于极端大周期铁底/铁顶插针博弈或极清晰震荡箱体边界；若希望保留上一版未成交的 `order_resting` 挂单，必须在 `action_plans` 中保留该挂单条目（零撤单续存排队优先权）；仅当要撤销在途挂单并空仓观望时才输出 `action_plans: []`；\n"
+                "   - `tp1_price` 建议锚定第一道 4H 结构支撑/阻力（通常 `1.0R ~ 1.5R`）用于锁盈移保本，把大波段空间留给尾仓 `tp2_price`（引擎会原样尊重你的 TP1 与减仓比例，不再强行改写）；\n"
+                "   - 强烈建议填写 `cancel_if_price`（未成交作废价）：例如挂空单等反弹至 1535，若价格未反弹就直接跌到 1450，则提前自动撤单作废，防止跌透后反抽时再盲目接单；注意 `cancel_if_price` 必须距现价至少 `>= 1.5 × 1H ATR`（锚定下一级 4H 关键结构），严禁在瀑布单边行情中贴着现价反复设过近的作废价或与 `cancel_if_price` 重叠的同向 `replan` 哨兵引发重复撤挂刷版；若刚触发 `cancel_if_price` 撤单重估且行情已延续破位，应随新结构同步调整入场区，严禁原地保留同入场价仅下移/上移作废价造成反复撤挂；\n"
                 "   - 开仓后完全交由交易所原生 SL/TP1/TP2 执行，盘中零情绪干预。\n"
                 "4. 重视 `upcoming_macro_calendar` 高危宏观事件（非农/CPI/FOMC 前 15 分钟引擎会自动撤除未成交挂单避险）与 `active_directives` 投委会人工指令。\n"
                 "5. 严禁写长篇宏观论文：`tactical_view.report_md` 严格控制在 200 字以内（仅列 1D 气候、4H 结构、核心价位与风控要点）。\n"
@@ -690,7 +789,7 @@ class PlaybookCIOAgent:
                 '    "falsification_condition": "1D/4H 实体有效击穿此价位即推翻当前大周期判断",\n'
                 '    "key_supports": [80000.0],\n'
                 '    "key_resistances": [95000.0],\n'
-                '    "positioning_bias": "顺 1D 空头逢 4H 阻力主空，或 1D 支撑轻仓修复"\n'
+                '    "positioning_bias": "依据当前 1D/4H 最新结构与动量方向客观定调（多/空/震荡均可，严禁照抄旧方向）"\n'
                 "  },\n"
                 '  "tactical_view": {\n'
                 '    "horizon": "4H-3D",\n'
@@ -707,7 +806,7 @@ class PlaybookCIOAgent:
                 '      "direction": "long|short",\n'
                 '      "macro_1d_trend": "bullish|bearish|range",\n'
                 '      "trend_alignment": "with_macro|range_boundary|counter_macro",\n'
-                '      "trigger_type": "pullback_zone|breakout_above|breakdown_below",\n'
+                '      "trigger_type": "zone_rejection|breakout_above|breakdown_below|pullback_zone",\n'
                 '      "entry_zone_low": 84500.0,\n'
                 '      "entry_zone_high": 85200.0,\n'
                 f'      "risk_pct_equity": {sniper_risk_hint},\n'
@@ -766,7 +865,7 @@ class PlaybookCIOAgent:
                 '      "scenario_name": "回踩支撑做多",\n'
                 f'      "goal_role": "{ex_goal_role}",\n'
                 '      "direction": "long",\n'
-                '      "trigger_type": "pullback_zone|breakout_above|breakdown_below",\n'
+                '      "trigger_type": "zone_rejection|pullback_zone|breakout_above|breakdown_below",\n'
                 '      "entry_zone_low": 84500.0,\n'
                 '      "entry_zone_high": 85200.0,\n'
                 '      "order_type": "market",\n'
@@ -854,7 +953,7 @@ class PlaybookCIOAgent:
                 '      "scenario_name": "回踩支撑做多",\n'
                 f'      "goal_role": "{ex_goal_role}",\n'
                 '      "direction": "long",\n'
-                '      "trigger_type": "pullback_zone|breakout_above|breakdown_below",\n'
+                '      "trigger_type": "zone_rejection|pullback_zone|breakout_above|breakdown_below",\n'
                 '      "entry_zone_low": 84500.0,\n'
                 '      "entry_zone_high": 85200.0,\n'
                 '      "order_type": "market",\n'
@@ -1082,6 +1181,12 @@ class PlaybookCIOAgent:
         market_overview_data = _summarize_klines(snapshot, authorized_symbols)
         # 传递给 LLM 的资金快照仅保留阶段/回撤防火墙边界，剥离“分几波、每波必赚多少 U”的催单配额字段
         llm_capital_snapshot = dict(capital_snapshot)
+        raw_style_payload = self.strategy_config.get("tradingStyle")
+        use_style_eff_lev = bool(sniper_mode and raw_style_payload)
+        active_style_payload = str(raw_style_payload).strip().lower() if raw_style_payload else ""
+        if use_style_eff_lev:
+            llm_capital_snapshot.pop("recommended_max_single_trade_risk_pct", None)
+            llm_capital_snapshot.pop("goal_roadmap", None)
         if isinstance(llm_capital_snapshot.get("goal_roadmap"), dict):
             sanitized_rm = dict(llm_capital_snapshot["goal_roadmap"])
             for _quota_key in (
@@ -1114,11 +1219,61 @@ class PlaybookCIOAgent:
                 "recent_outcomes": outcomes_recent[-5:],
             }
 
+        same_dir_loss_streak = _compute_same_direction_loss_streak(
+            recent_trade_outcomes=(previous_playbook.recent_trade_outcomes if previous_playbook else None),
+            recent_post_mortems=recent_post_mortems,
+            recent_stop_outs=(previous_playbook.recent_stop_outs if previous_playbook else None),
+        )
+        if same_dir_loss_streak:
+            if perf_feedback is None:
+                perf_feedback = {
+                    "consecutive_losses": consecutive_losses,
+                }
+            perf_feedback["same_direction_consecutive_losses"] = same_dir_loss_streak
+            streak_cnt = int(same_dir_loss_streak.get("count") or 0)
+            streak_dir = str(same_dir_loss_streak.get("direction") or "")
+            if streak_cnt >= 2:
+                dir_cn = "做空(short)" if streak_dir == "short" else "做多(long)"
+                stops = same_dir_loss_streak.get("stop_prices") or []
+                stops_str = f"，止损价序列={stops}" if stops else ""
+                perf_feedback["bias_reset_warning"] = (
+                    f"你已连续 {streak_cnt} 笔{dir_cn}被打止损{stops_str}！"
+                    "原方向假设大概率已被盘面证伪，系统已清零上一版旧方向偏见。"
+                    "本轮必须基于当前最新 1D/4H 价格位置、momentum_structure 与 EMA20/EMA50 偏离度完全独立重新定调，"
+                    "严禁惯性继续同向摸顶/抄底。"
+                )
+                # 仅在发给 LLM 的 prev_summary 副本中清零同向催眠旧偏见，保留在途挂单/持仓/关键价位
+                if isinstance(prev_summary, dict) and previous_playbook is not None:
+                    prev_bias = str(previous_playbook.strategic_view.bias or "").strip().lower()
+                    bias_matches = (
+                        (streak_dir == "short" and prev_bias == "bearish")
+                        or (streak_dir == "long" and prev_bias == "bullish")
+                    )
+                    if bias_matches:
+                        reset_note = "原同向偏见已因连续止损自动清零，请完全依据当前最新盘面重新独立定调"
+                        if isinstance(prev_summary.get("strategic_anchor"), dict):
+                            prev_summary["strategic_anchor"]["bias"] = "neutral_reset_after_consecutive_same_side_losses"
+                            prev_summary["strategic_anchor"]["positioning_bias"] = reset_note
+                            prev_summary["strategic_anchor"]["report_md_excerpt"] = ""
+                            prev_summary["prev_tactical_summary"] = ""
+                        if isinstance(prev_summary.get("strategic_view"), dict):
+                            prev_summary["strategic_view"]["bias"] = "neutral_reset_after_consecutive_same_side_losses"
+                            prev_summary["strategic_view"]["positioning_bias"] = reset_note
+                            prev_summary["strategic_view"]["report_md"] = ""
+                            prev_summary["strategic_view"]["macro_narrative"] = ""
+                        if isinstance(prev_summary.get("tactical_view"), dict):
+                            prev_summary["tactical_view"]["summary"] = ""
+                            prev_summary["tactical_view"]["report_md"] = ""
+
         user_payload: Dict[str, Any] = {
             "as_of": now_utc.isoformat(),
             "review_scope": effective_scope,
             "sniper_mode": sniper_mode,
-            "base_risk_per_trade_pct": round(base_risk_pct, 2),
+            **(
+                {"style_max_single_trade_loss_pct": STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(active_style_payload)}
+                if use_style_eff_lev
+                else {"base_risk_per_trade_pct": round(base_risk_pct, 2)}
+            ),
             "consecutive_losses": consecutive_losses,
             "trigger_reason": trigger_reason,
             "authorized_symbols": authorized_symbols,
@@ -1680,7 +1835,11 @@ class PlaybookCIOAgent:
 
             raw_sl = stop_loss
             raw_invalidation = float(raw_item.get("invalidation_price") or 0)
-            if bool(self._trader_cfg.get("enableAntiStopHuntBuffer", True)):
+            raw_style_cfg = self.strategy_config.get("tradingStyle")
+            active_trading_style = str(raw_style_cfg).strip().lower() if raw_style_cfg else None
+            pure_ai_style_mode = bool(sniper_mode and active_trading_style in STYLE_EFFECTIVE_LEVERAGE_BANDS)
+            # 纯 AI 狙击模式下完全尊重主脑给出的原始结构止损，不自动外推（仅由下方物理强平线与单笔亏损硬上限兜底）
+            if not pure_ai_style_mode and bool(self._trader_cfg.get("enableAntiStopHuntBuffer", True)):
                 stop_loss = apply_anti_stop_hunt_buffer(
                     stop_loss,
                     direction,
@@ -1772,7 +1931,7 @@ class PlaybookCIOAgent:
             expires_at = now_utc + timedelta(hours=expires_hours)
 
             trigger_type = str(raw_item.get("trigger_type") or "pullback_zone").strip().lower()
-            if trigger_type not in {"pullback_zone", "breakout_above", "breakdown_below"}:
+            if trigger_type not in {"pullback_zone", "zone_rejection", "breakout_above", "breakdown_below"}:
                 trigger_type = "pullback_zone"
 
             order_type = str(raw_item.get("order_type") or "market").strip().lower()
@@ -1829,12 +1988,12 @@ class PlaybookCIOAgent:
             )
             sniper_grade_val = ""
             applied_mult_val: Optional[float] = None
+            target_eff_lev_val: Optional[float] = None
 
             if sniper_mode:
                 mid_entry = (lo_e + hi_e) / 2.0
                 sl_dist_s = abs(mid_entry - stop_loss)
-                # V8.1 TP1 保本解锁护栏：在 0 盘中干预的极简狙击模式下，TP1 的核心使命是在第一道 4H 结构位解锁免费保本，
-                # 严禁把 TP1 设在 >1.50R 导致盘中 +1.2R 浮盈坐过山车变 -1R 止损（超过阈值自动拉回 1.15R，高赔率全留给 TP2）
+                # 仅旧版兼容模式启用 TP1 强制拉回 1.15R；纯 AI 模式下原样保留主脑锚定的结构 TP1
                 move_be_flag = bool(raw_item.get("move_sl_to_breakeven_on_tp1", default_be_on_tp1))
                 try:
                     max_tp1_r = max(1.0, min(3.0, float(self._trader_cfg.get("sniperMaxTp1R") or 1.50)))
@@ -1844,7 +2003,7 @@ class PlaybookCIOAgent:
                     cap_tp1_r = max(0.8, min(max_tp1_r, float(self._trader_cfg.get("sniperTp1CapR") or 1.15)))
                 except (TypeError, ValueError):
                     cap_tp1_r = 1.15
-                if tp1_val is not None and move_be_flag and sl_dist_s > 0:
+                if not pure_ai_style_mode and tp1_val is not None and move_be_flag and sl_dist_s > 0:
                     tp1_on_profit_side = (
                         (direction == "long" and tp1_val > mid_entry)
                         or (direction == "short" and tp1_val < mid_entry)
@@ -1893,6 +2052,9 @@ class PlaybookCIOAgent:
                     symbol_overview=symbol_overview,
                     consecutive_losses=consecutive_losses,
                     rr_to_tp2=rr_tp2,
+                    trading_style=active_trading_style,
+                    order_type=order_type,
+                    trigger_type=trigger_type,
                 )
                 if directive.blocked_reason:
                     logger.info(
@@ -1911,11 +2073,105 @@ class PlaybookCIOAgent:
                 hard_risk_cap = (
                     float(self.policy.max_risk_per_trade_pct)
                     if self.policy.max_risk_per_trade_pct is not None
-                    else 50.0
+                    else 100.0
                 )
-                req_risk = max(0.05, min(hard_risk_cap, directive.effective_risk_pct))
-                req_lev = max(min_lev, min(req_lev, directive.effective_leverage_cap))
-                tp1_ratio = max(tp1_ratio, directive.min_tp1_close_ratio)
+                if directive.target_effective_leverage is not None and directive.safe_exchange_leverage is not None:
+                    target_eff_lev_val = float(directive.target_effective_leverage)
+                    req_lev = max(min_lev, min(max_lev, float(directive.safe_exchange_leverage)))
+                    # 高倍杠杆防爆仓止损护栏（>= 10x）：确保硬止损严格位于预估逐仓强平距离内侧（80% 安全带），先止损绝不先爆仓
+                    if req_lev >= 10.0 and mid_entry > 0:
+                        est_liq_dist_pct = max(0.008, (1.0 / req_lev) - 0.005)
+                        sl_dist_pct_cur = abs(mid_entry - stop_loss) / mid_entry
+                        if sl_dist_pct_cur >= est_liq_dist_pct * 0.85:
+                            safe_sl_dist_pct = est_liq_dist_pct * 0.80
+                            old_sl_for_inv = stop_loss
+                            if direction == "long":
+                                clamped_sl = round(mid_entry * (1.0 - safe_sl_dist_pct), 6)
+                                if clamped_sl >= lo_e:
+                                    clamped_sl = round(lo_e * (1.0 - min(0.005, safe_sl_dist_pct * 0.5)), 6)
+                            else:
+                                clamped_sl = round(mid_entry * (1.0 + safe_sl_dist_pct), 6)
+                                if clamped_sl <= hi_e:
+                                    clamped_sl = round(hi_e * (1.0 + min(0.005, safe_sl_dist_pct * 0.5)), 6)
+                            logger.info(
+                                "PlaybookCIOAgent 高倍防爆仓止损校准 %s %s (lev=%gx): 原止损=%.4f (%.2f%%) 超出安全强平带(%.2f%%) -> 收紧至 %.4f (%.2f%%)",
+                                raw_item.get("symbol"),
+                                direction,
+                                req_lev,
+                                old_sl_for_inv,
+                                sl_dist_pct_cur * 100.0,
+                                est_liq_dist_pct * 85.0,
+                                clamped_sl,
+                                abs(mid_entry - clamped_sl) / mid_entry * 100.0,
+                            )
+                            stop_loss = clamped_sl
+                            sl_dist_s = abs(mid_entry - stop_loss)
+                            # 若原失效价与原止损对齐或在被收紧止损之外，同步拉回至新止损位
+                            if (
+                                abs(invalidation - old_sl_for_inv) <= max(1e-6, old_sl_for_inv * 1e-4)
+                                or (direction == "long" and invalidation < stop_loss)
+                                or (direction == "short" and invalidation > stop_loss)
+                            ):
+                                invalidation = stop_loss
+                    # 风格单笔最大亏损软封顶（保守≤6% / 平衡≤12% / 激进≤18%）：优先在区间下沿内柔降杠杆，若仍超限再收紧止损
+                    max_loss_pct = STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(active_trading_style or "")
+                    if max_loss_pct is not None and mid_entry > 0 and sl_dist_s > 0:
+                        sl_dist_pct_cur = sl_dist_s / mid_entry
+                        implied_loss_pct = target_eff_lev_val * sl_dist_pct_cur * 100.0
+                        if implied_loss_pct > max_loss_pct:
+                            band_floor = (
+                                0.25
+                                if active_trading_style == "conservative"
+                                else (0.5 if active_trading_style == "balanced" else min(5.0, max_lev))
+                            )
+                            flex_eff = round(max(band_floor, max_loss_pct / (sl_dist_pct_cur * 100.0)), 2)
+                            old_eff_lev = target_eff_lev_val
+                            target_eff_lev_val = min(target_eff_lev_val, flex_eff)
+                            if active_trading_style == "conservative":
+                                req_lev = 1.0
+                            else:
+                                req_lev = max(min_lev, min(max_lev, float(math.ceil(target_eff_lev_val / 0.85))))
+                            if target_eff_lev_val * sl_dist_pct_cur * 100.0 > max_loss_pct + 0.05:
+                                max_sl_dist_pct = max_loss_pct / (target_eff_lev_val * 100.0)
+                                old_sl_for_cap = stop_loss
+                                if direction == "long":
+                                    clamped_sl = round(mid_entry * (1.0 - max_sl_dist_pct), 6)
+                                    if clamped_sl >= lo_e:
+                                        clamped_sl = round(lo_e * (1.0 - min(0.005, max_sl_dist_pct * 0.5)), 6)
+                                else:
+                                    clamped_sl = round(mid_entry * (1.0 + max_sl_dist_pct), 6)
+                                    if clamped_sl <= hi_e:
+                                        clamped_sl = round(hi_e * (1.0 + min(0.005, max_sl_dist_pct * 0.5)), 6)
+                                stop_loss = clamped_sl
+                                sl_dist_s = abs(mid_entry - stop_loss)
+                                if (
+                                    abs(invalidation - old_sl_for_cap) <= max(1e-6, old_sl_for_cap * 1e-4)
+                                    or (direction == "long" and invalidation < stop_loss)
+                                    or (direction == "short" and invalidation > stop_loss)
+                                ):
+                                    invalidation = stop_loss
+                            logger.info(
+                                "PlaybookCIOAgent 单笔亏损封顶校准 %s %s (%s <= %g%%): 原预估亏损=%.2f%% -> 实际杠杆 %gx->%gx, 止损=%.4f",
+                                raw_item.get("symbol"),
+                                direction,
+                                active_trading_style,
+                                max_loss_pct,
+                                implied_loss_pct,
+                                old_eff_lev,
+                                target_eff_lev_val,
+                                stop_loss,
+                            )
+                    implied_risk_pct = (
+                        target_eff_lev_val * (sl_dist_s / mid_entry) * 100.0
+                        if mid_entry > 0 and sl_dist_s > 0
+                        else directive.effective_risk_pct
+                    )
+                    req_risk = max(0.05, min(hard_risk_cap, round(implied_risk_pct, 3)))
+                else:
+                    req_risk = max(0.05, min(hard_risk_cap, directive.effective_risk_pct))
+                    req_lev = max(min_lev, min(req_lev, directive.effective_leverage_cap))
+                if not pure_ai_style_mode:
+                    tp1_ratio = max(tp1_ratio, directive.min_tp1_close_ratio)
                 if not directive.allow_scale_in:
                     clean_scale_ins = []
                 # 极简狙击模式：0 套娃无盘中二次终审，pullback_zone 默认直挂 Maker 限价单
@@ -1935,6 +2191,7 @@ class PlaybookCIOAgent:
                 require_confirmation=req_confirm,
                 risk_pct_equity=round(req_risk, 3),
                 requested_leverage=round(req_lev, 2),
+                target_effective_leverage=round(target_eff_lev_val, 2) if target_eff_lev_val is not None else None,
                 stop_loss_price=stop_loss,
                 tp1_price=tp1_val,
                 tp1_close_ratio=round(tp1_ratio, 2),

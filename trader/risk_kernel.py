@@ -58,8 +58,10 @@ class HardRiskPolicy:
             )
             directions = tuple(item for item in directions if item in requested)
 
-        default_margin_usage = _decimal(config.get("maxPositionRatio"), "30")
+        trader_cfg = config.get("traderConfig") if isinstance(config.get("traderConfig"), dict) else {}
+        sniper_mode = bool(trader_cfg.get("sniperMode", False))
         trading_style = str(config.get("tradingStyle") or "balanced").lower()
+        default_margin_usage = _decimal(config.get("maxPositionRatio"), "30")
         raw_max_leverage = raw.get("maxLeverage")
         resolved_max_leverage = (
             raw_max_leverage if raw_max_leverage is not None else config.get("maxLeverage")
@@ -68,12 +70,22 @@ class HardRiskPolicy:
             Decimal("1"),
             _decimal(resolved_max_leverage, "5"),
         )
-        min_leverage = Decimal("2") if trading_style == "aggressive" else Decimal("1")
+        if trading_style == "ultra_aggressive":
+            min_leverage = min(Decimal("20"), configured_max_leverage)
+        elif trading_style == "aggressive":
+            min_leverage = Decimal("2")
+        else:
+            min_leverage = Decimal("1")
         max_leverage = (
             Decimal("1")
             if trading_style == "conservative"
             else configured_max_leverage
         )
+        # V8 极简狙击四档实际杠杆模式下，仓位由风格目标实际杠杆精确控制；
+        # 若用户未在 hardRiskPolicy 显式设 maxMarginUsagePct，自动放宽保证金占比上限至 95%
+        # 并允许名义敞口覆盖 max_leverage × 100%，避免旧配置 maxPositionRatio=30%/60% 误截断 5x/10x/20x+ 仓位。
+        if sniper_mode and raw.get("maxMarginUsagePct") is None:
+            default_margin_usage = max(default_margin_usage, Decimal("95"))
         def _opt_pos_dec(val: Any) -> Optional[Decimal]:
             if val is None or str(val).strip() == "":
                 return None
@@ -85,6 +97,8 @@ class HardRiskPolicy:
         if max_order_notional is None and max_order_margin is not None:
             max_order_notional = max_order_margin * max_leverage
         default_gross_exposure = default_margin_usage * max_leverage
+        if sniper_mode:
+            default_gross_exposure = max(default_gross_exposure, max_leverage * Decimal("100"))
         raw_min_notional = raw.get("minOrderNotionalUSDT")
         resolved_min_notional = (
             raw_min_notional if raw_min_notional is not None else config.get("minOrderAmount")
@@ -311,10 +325,17 @@ class RiskKernel:
                 "requested_leverage",
             )
         approved_leverage = min(requested_leverage, self.policy.max_leverage)
-        peak_equity = _decimal(getattr(account, "peak_equity", equity), str(equity))
+        # 硬回撤熔断优先锚定已实现净值高水位（peak_realized_equity），防止盈利单盘中浮盈尖峰回吐后保本结单误触发假熔断；
+        # 仍用当前实时 equity 对比（故真亏本金、亏已落袋利润及持仓浮亏均 100% 正常触发熔断）
+        raw_realized_peak = getattr(account, "peak_realized_equity", None)
+        peak_for_dd = (
+            _decimal(raw_realized_peak, str(equity))
+            if raw_realized_peak is not None
+            else _decimal(getattr(account, "peak_equity", equity), str(equity))
+        )
         drawdown_pct = (
-            max(Decimal("0"), (peak_equity - equity) / peak_equity * Decimal("100"))
-            if peak_equity > 0 else Decimal("0")
+            max(Decimal("0"), (peak_for_dd - equity) / peak_for_dd * Decimal("100"))
+            if peak_for_dd > 0 else Decimal("0")
         )
         if drawdown_pct >= self.policy.max_drawdown_pct:
             return self._reject(

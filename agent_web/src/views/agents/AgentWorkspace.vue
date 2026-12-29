@@ -4,18 +4,16 @@
       <template v-if="agents.length === 0 && !loadingAgents">
         <div class="empty-workspace">
           <div class="empty-content">
-            <div class="empty-icon">🤖</div>
-            <h2 class="empty-title">您还没有创建任何 CIO 交易 Agent</h2>
+            <h2 class="empty-title">暂无交易 Agent</h2>
             <p class="empty-desc">
-              以首席投资官（CIO）方式制定长短期作战计划表、规划资金与盈利目标<br>
-              零 Token 高频守望点位、自动分批止盈移保本，并在平仓后自动复盘沉淀纪律
+              创建一个交易 Agent，配置标的、风控参数与策略执行计划
             </p>
             <el-button type="primary" size="large" @click="openCreateDialog">
-              + 创建第一个 Agent
+              新建 Agent
             </el-button>
             <p class="empty-tip">
-              💡 建议先配置交易所 API →
-              <router-link to="/exchange-accounts" class="tip-link">去配置</router-link>
+              尚未绑定交易所账号？
+              <router-link to="/exchange-accounts" class="tip-link">前往配置</router-link>
             </p>
           </div>
         </div>
@@ -339,7 +337,7 @@ onMounted(async () => {
 .agent-workspace {
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 70px);
+  height: calc(100vh - 54px);
   background: var(--color-bg-base);
   overflow: hidden;
 }
@@ -347,7 +345,7 @@ onMounted(async () => {
 .workspace-main {
   flex: 1;
   min-width: 0;
-  padding: 16px 20px 24px;
+  padding: 16px 20px 28px;
   overflow: auto;
 }
 
@@ -357,14 +355,19 @@ onMounted(async () => {
 }
 
 .agent-switcher-select {
-  width: 220px;
+  width: 196px;
 }
 
 .agent-switcher-select :deep(.el-select__wrapper) {
   font-weight: 600;
-  font-size: 14px;
-  border-radius: 8px;
-  box-shadow: 0 0 0 1px var(--color-border-strong) inset;
+  font-size: 13.5px;
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px #E4E4E7 inset !important;
+  min-height: 34px;
+}
+
+.agent-switcher-select :deep(.el-select__wrapper:hover) {
+  box-shadow: 0 0 0 1px #D4D4D8 inset !important;
 }
 
 .switcher-dropdown-header {

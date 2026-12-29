@@ -23,6 +23,7 @@ from trader.playbook.schemas import (
     compute_next_candle_close_utc,
     plan_requires_right_side_confirmation,
 )
+from trader.playbook.sniper_sizing import STYLE_MAX_SINGLE_TRADE_LOSS_PCT
 from trader.playbook.store import PlaybookStore
 from trader.playbook.watcher import PlaybookWatcher, _find_any_position, _find_position
 from trader.risk_kernel import HardRiskPolicy, RiskKernel
@@ -324,6 +325,7 @@ class PlaybookCoordinator:
         decisions: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
         triggered_groups_done: set[str],
+        trigger_reason_hint: Optional[str] = None,
     ) -> bool:
         """极简 4H+ 狙击直连入场（0 LLM 终审）：直接提交 Maker 预挂限价单或突破直连单，100% 过硬风控核验。"""
         # 震荡区间允许同 scenario_group 挂出多/空相反方向双边 Maker 限价单（任一侧成交后由 mark_plan_filled 自动撤另一侧实现 OCO 互斥）；
@@ -339,18 +341,6 @@ class PlaybookCoordinator:
             return False
         if _find_position(account, target_plan.symbol, target_plan.direction) is not None:
             return False
-
-        cd_until = _aware(playbook.goal_cooldown_until) if playbook.goal_cooldown_until else None
-        if cd_until is not None and cd_until > now_utc:
-            target_plan.entry_defer_until = cd_until
-            target_plan.status_reason = f"达标强制冷静锁定期内（至 {cd_until.strftime('%Y-%m-%d %H:%M')} UTC），暂停新挂单保护利润"
-            events.append({
-                "type": "entry_goal_cooldown_blocked",
-                "symbol": target_plan.symbol,
-                "plan_id": target_plan.plan_id,
-                "cooldown_until": cd_until.isoformat(),
-            })
-            return True
 
         prices = getattr(snapshot, "prices", None) or {}
         cur_px = float(prices.get(target_plan.symbol) or 0.0)
@@ -397,7 +387,10 @@ class PlaybookCoordinator:
             if candidate is not None:
                 candidate["execution_role"] = "playbook_resting_limit"
         else:
-            confirm_reason = f"极简狙击突破直连执行（{grade_tag}，0 盘中 LLM 干预）"
+            if trigger_reason_hint:
+                confirm_reason = f"极简狙击右侧确认执行：{trigger_reason_hint}（{grade_tag}，0 盘中 LLM 干预）"
+            else:
+                confirm_reason = f"极简狙击突破直连执行（{grade_tag}，0 盘中 LLM 干预）"
             candidate = self._build_entry_decision(
                 plan=target_plan,
                 playbook=playbook,
@@ -630,19 +623,11 @@ class PlaybookCoordinator:
                 "policy": current_playbook.manual_lock_breach_policy,
             })
 
-        # 0.2 达标瞬间铁律：首次跨入 goal_achieved（目标盈利 >= 100%）时，自动清退在途风险敞口并开启强制空仓冷静锁定期（默认 48h）
+        # 0.2 达标瞬间锁利（已移除 48h 强制冷静锁定期）：首次跨入 goal_achieved 时按配置全平并撤销在途挂单锁住利润
         if current_playbook is not None:
             cur_posture_now = str(capital_snapshot.get("capital_posture") or "")
             prev_posture_now = str(current_playbook.capital_plan.capital_posture or "")
-            existing_cd = _aware(current_playbook.goal_cooldown_until) if current_playbook.goal_cooldown_until else None
-            if cur_posture_now == "goal_achieved" and prev_posture_now != "goal_achieved" and existing_cd is None:
-                try:
-                    cd_hours = max(0, min(24 * 14, int(self._trader_cfg.get("goalAchievedCooldownHours", 48))))
-                except (TypeError, ValueError):
-                    cd_hours = 48
-                if cd_hours > 0:
-                    current_playbook.goal_cooldown_until = now_utc + timedelta(hours=cd_hours)
-                    playbook_dirty = True
+            if cur_posture_now == "goal_achieved" and prev_posture_now != "goal_achieved":
                 if bool(self._trader_cfg.get("flattenOnGoalAchieved", True)) and self._execution_mode != "shadow":
                     if hasattr(account, "get_all_positions"):
                         for open_pos in list(account.get_all_positions() or []):
@@ -655,7 +640,7 @@ class PlaybookCoordinator:
                                     "symbol": p_sym,
                                     "quantity": p_qty,
                                     "order_type": "market",
-                                    "reason": f"[达标瞬间铁律] 账户已达成 100% 阶段盈利目标，立即全平锁利并进入 {cd_hours}h 强制冷静期",
+                                    "reason": "[达标瞬间铁律] 账户已达成 100% 阶段盈利目标，立即全平锁利",
                                     "source": "playbook_goal_lockout",
                                 })
                     already_cxl = {str(d.get("order_id") or "") for d in decisions if d.get("action") == "cancel_order"}
@@ -666,7 +651,7 @@ class PlaybookCoordinator:
                                 "symbol": r_p.symbol,
                                 "order_id": str(r_p.resting_order_id),
                                 "plan_id": r_p.plan_id,
-                                "reason": f"[达标瞬间铁律] 阶段盈利已达标，撤销在途预挂单并进入 {cd_hours}h 冷静期",
+                                "reason": "[达标瞬间铁律] 阶段盈利已达标，撤销在途预挂单锁利",
                                 "source": "playbook_goal_lockout",
                             })
                             r_p.status = "voided"
@@ -675,12 +660,8 @@ class PlaybookCoordinator:
                             playbook_dirty = True
                 events.append({
                     "type": "goal_achieved_lockout_activated",
-                    "cooldown_hours": cd_hours,
-                    "cooldown_until": (
-                        current_playbook.goal_cooldown_until.isoformat()
-                        if current_playbook.goal_cooldown_until
-                        else None
-                    ),
+                    "cooldown_hours": 0,
+                    "cooldown_until": None,
                     "firewall_locked_usdt": capital_snapshot.get("firewall_locked_usdt"),
                 })
 
@@ -861,7 +842,6 @@ class PlaybookCoordinator:
         # 1.8 处理持仓浮盈滚仓触发（倒金字塔 add_long / add_short + 强制锁死零本金风险移动止损）
         if watcher_res.scale_in_triggers and current_playbook is not None:
             cur_posture_si = str(capital_snapshot.get("capital_posture") or "normal_accumulation")
-            cd_until_si = _aware(current_playbook.goal_cooldown_until) if current_playbook.goal_cooldown_until else None
             for si in watcher_res.scale_in_triggers:
                 si_plan_ref: ActionPlanItem = si["plan"]
                 si_step_ref: ScaleInStep = si["step"]
@@ -872,9 +852,9 @@ class PlaybookCoordinator:
                 if target_step is None or target_step.status != "pending":
                     continue
 
-                if (cd_until_si is not None and cd_until_si > now_utc) or cur_posture_si in {"defensive_drawdown", "goal_achieved"}:
+                if cur_posture_si in {"defensive_drawdown", "goal_achieved"}:
                     target_step.status = "skipped"
-                    target_step.status_reason = f"当前资金姿态 {cur_posture_si} 或处于达标冷静期，风控自动跳过本次浮盈滚仓"
+                    target_step.status_reason = f"当前资金姿态 {cur_posture_si}，风控自动跳过本次浮盈滚仓"
                     playbook_dirty = True
                     events.append({
                         "type": "scale_in_skipped",
@@ -1165,29 +1145,32 @@ class PlaybookCoordinator:
                     decisions=decisions,
                     events=events,
                     triggered_groups_done=triggered_groups_done,
+                    trigger_reason_hint=mkt_plan.status_reason,
                 ):
                     playbook_dirty = True
                     entry_approved_count += 1
-        if watcher_res.entry_triggers and current_playbook is not None:
+        # 统一计算物理静默状态（紧急熔断 Kill Switch / 净值不足最小下单额 / 硬回撤熔断），防止空烧 LLM Token
+        kill_switch_on = bool(self.policy.kill_switch)
+        dd_pct_now = float(capital_snapshot.get("drawdown_pct") or 0.0)
+        max_dd_hard = float(self.policy.max_drawdown_pct or 0.0)
+        has_open_pos = bool(account.get_all_positions()) if hasattr(account, "get_all_positions") else False
+        dd_frozen = bool(not has_open_pos and max_dd_hard > 0 and dd_pct_now >= max_dd_hard)
+        equity_now = float(capital_snapshot.get("current_equity_usdt") or getattr(account, "equity", 0) or 0.0)
+        avail_now = float(capital_snapshot.get("available_balance_usdt") or getattr(account, "balance", 0) or 0.0)
+        min_notional_f = float(getattr(self.policy, "min_order_notional", 0) or 0.0)
+        max_possible_notional = max(0.0, avail_now) * float(self.policy.max_leverage or 1.0)
+        insufficient_funds = bool(
+            not has_open_pos
+            and (equity_now <= 0.0 or (min_notional_f > 0 and max_possible_notional < min_notional_f))
+        )
+        llm_frozen_for_entry = bool(kill_switch_on or dd_frozen or insufficient_funds)
+
+        if watcher_res.entry_triggers and current_playbook is not None and not llm_frozen_for_entry:
             for trigger_plan in watcher_res.entry_triggers:
                 if trigger_plan.scenario_group in triggered_groups_done:
                     continue
                 target_plan = self._find_plan(current_playbook, trigger_plan.plan_id)
                 if target_plan is None or target_plan.status != "watching":
-                    continue
-
-                # 3.0A 达标冷静期硬锁定：达标后强制空仓冷静窗口内禁止任何新开仓终审
-                cd_until = _aware(current_playbook.goal_cooldown_until) if current_playbook.goal_cooldown_until else None
-                if cd_until is not None and cd_until > now_utc:
-                    target_plan.entry_defer_until = cd_until
-                    target_plan.status_reason = f"达标强制冷静锁定期内（至 {cd_until.strftime('%Y-%m-%d %H:%M')} UTC），暂停新开仓保护利润"
-                    playbook_dirty = True
-                    events.append({
-                        "type": "entry_goal_cooldown_blocked",
-                        "symbol": target_plan.symbol,
-                        "plan_id": target_plan.plan_id,
-                        "cooldown_until": cd_until.isoformat(),
-                    })
                     continue
 
                 # 3.0B 止损后禁入真空带赌气补单确定性护栏
@@ -1450,6 +1433,60 @@ class PlaybookCoordinator:
             force_replan
             or (not manual_locked_active and (watcher_res.needs_replan or current_playbook is None))
         )
+        # 物理熔断空仓静默：Kill Switch / 余额不足最小下单额 / 硬回撤熔断时，自动撤销在途预挂单并跳过后续 LLM 重规划，避免空烧 Token
+        if should_replan and not force_replan and (kill_switch_on or insufficient_funds or dd_frozen):
+            should_replan = False
+            if kill_switch_on:
+                freeze_source = "playbook_kill_switch_freeze"
+                freeze_reason = "紧急熔断开关（Kill Switch）已开启，自动撤单并跳过 LLM 重规划以节省 Token"
+                freeze_event: Dict[str, Any] = {
+                    "type": "replan_skipped_kill_switch",
+                    "reason": freeze_reason,
+                }
+            elif insufficient_funds:
+                freeze_source = "playbook_insufficient_funds_freeze"
+                freeze_reason = (
+                    f"账户可用资金({avail_now:.2f}U × {float(self.policy.max_leverage):g}x)"
+                    f"不足最小下单额({min_notional_f:g}U)，空仓静默跳过 LLM 重规划以节省 Token"
+                )
+                freeze_event = {
+                    "type": "replan_skipped_insufficient_funds",
+                    "equity": round(equity_now, 2),
+                    "available": round(avail_now, 2),
+                    "min_order_notional": round(min_notional_f, 2),
+                    "reason": freeze_reason,
+                }
+            else:
+                freeze_source = "playbook_max_drawdown_freeze"
+                freeze_reason = (
+                    f"账户回撤 {dd_pct_now:.2f}% 已达硬上限 {max_dd_hard:g}%，空仓静默跳过 LLM 重规划以节省 Token"
+                )
+                freeze_event = {
+                    "type": "replan_skipped_max_drawdown",
+                    "drawdown_pct": round(dd_pct_now, 2),
+                    "max_drawdown_pct": round(max_dd_hard, 2),
+                    "reason": freeze_reason,
+                }
+            if current_playbook is not None:
+                paused_any = False
+                for resting_p in current_playbook.action_plans:
+                    if resting_p.status == "order_resting":
+                        if resting_p.resting_order_id:
+                            decisions.append({
+                                "action": "cancel_order",
+                                "symbol": resting_p.symbol,
+                                "order_id": str(resting_p.resting_order_id),
+                                "plan_id": resting_p.plan_id,
+                                "reason": freeze_reason,
+                                "source": freeze_source,
+                            })
+                        resting_p.status = "paused"
+                        resting_p.resting_order_id = None
+                        resting_p.status_reason = freeze_reason
+                        paused_any = True
+                if paused_any:
+                    await self.store.save_playbook(current_playbook)
+            events.append(freeze_event)
         if should_replan:
             scope: Literal["tactical", "strategic"] = (
                 force_replan_scope
@@ -2341,6 +2378,12 @@ class PlaybookCoordinator:
             sym_budget.max_margin_usdt if (sym_budget and sym_budget.max_margin_usdt > 0) else available,
         )
 
+        if (
+            (plan.direction == "long" and ref_price <= plan.stop_loss_price)
+            or (plan.direction == "short" and ref_price >= plan.stop_loss_price)
+        ):
+            return None
+
         stop_dist = abs(ref_price - plan.stop_loss_price)
         if stop_dist <= 0 or effective_margin <= 0:
             return None
@@ -2358,41 +2401,75 @@ class PlaybookCoordinator:
         ):
             exhaustion_cap = max(float(self.policy.min_leverage), min(float(self.policy.max_leverage), 3.0))
             leverage = min(leverage, exhaustion_cap)
-        qty_by_margin = (effective_margin * leverage) / ref_price
-        risk_caps_pct = [
-            float(v)
-            for v in (
-                plan.risk_pct_equity,
-                cap_plan.max_single_trade_risk_pct,
-                float(self.policy.max_risk_per_trade_pct) if self.policy.max_risk_per_trade_pct is not None else None,
-                sym_budget.max_risk_pct if sym_budget else None,
-            )
-            if v is not None and float(v) > 0
-        ]
         risk_clamp_warning: Optional[str] = None
-        if risk_caps_pct:
-            # 始终严格执行“以损定仓”：即使硬风控未显式设置 maxRiskPerTradePct，也绝不允许突破计划与资金预算声明的单笔风险上限
-            effective_risk_pct = min(risk_caps_pct)
-            risk_usdt = equity * effective_risk_pct / 100.0
-            qty_by_risk = risk_usdt / stop_dist
-            quantity = min(qty_by_risk, qty_by_margin)
-            policy_risk_cap = (
-                float(self.policy.max_risk_per_trade_pct)
-                if self.policy.max_risk_per_trade_pct is not None
+        target_eff_lev = getattr(plan, "target_effective_leverage", None)
+        if self._sniper_mode and target_eff_lev is not None and float(target_eff_lev) > 0:
+            # 四档实际杠杆模式：直接按「账户净值 × 目标实际杠杆 ÷ 入场价」精确算仓，
+            # 并以「可用保证金 95% 安全缓冲 × 交易所安全逐仓杠杆」封顶（若硬风控显式设了 maxRiskPerTradePct 则遵守之）。
+            margin_cap_sniper = min(
+                available * 0.95,
+                equity * float(self.policy.max_margin_usage_pct) / 100.0,
+            )
+            if self.policy.max_order_margin is not None and float(self.policy.max_order_margin) > 0:
+                margin_cap_sniper = min(margin_cap_sniper, float(self.policy.max_order_margin))
+            qty_by_margin = (max(0.0, margin_cap_sniper) * leverage) / ref_price
+            qty_by_style = (equity * float(target_eff_lev)) / ref_price
+            quantity = min(qty_by_style, qty_by_margin)
+            raw_style_c = self.strategy_config.get("tradingStyle")
+            style_loss_cap = (
+                STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(str(raw_style_c).strip().lower())
+                if raw_style_c
                 else None
             )
-            if (
-                qty_by_risk < qty_by_margin
-                and policy_risk_cap is not None
-                and effective_risk_pct <= policy_risk_cap + 1e-9
-                and float(plan.risk_pct_equity or 0.0) > policy_risk_cap * 1.25
-            ):
-                risk_clamp_warning = (
-                    f"计划风险 {plan.risk_pct_equity:g}% 被硬风控 maxRiskPerTradePct={policy_risk_cap:g}% 缩量"
-                    f"（实际风控敞口 {round(risk_usdt, 2)}U）"
-                )
+            if style_loss_cap is not None and style_loss_cap > 0 and stop_dist > 0:
+                qty_by_style_loss = (equity * float(style_loss_cap) / 100.0) / stop_dist
+                if qty_by_style_loss < quantity:
+                    quantity = qty_by_style_loss
+            if self.policy.max_risk_per_trade_pct is not None and float(self.policy.max_risk_per_trade_pct) > 0:
+                policy_risk_cap = float(self.policy.max_risk_per_trade_pct)
+                risk_usdt_cap = equity * policy_risk_cap / 100.0
+                qty_by_hard_risk = risk_usdt_cap / stop_dist
+                if qty_by_hard_risk < quantity:
+                    quantity = qty_by_hard_risk
+                    risk_clamp_warning = (
+                        f"实际杠杆 {float(target_eff_lev):g}x 被硬风控 maxRiskPerTradePct={policy_risk_cap:g}% 缩量"
+                        f"（实际风控敞口 {round(risk_usdt_cap, 2)}U）"
+                    )
         else:
-            quantity = qty_by_margin
+            qty_by_margin = (effective_margin * leverage) / ref_price
+            risk_caps_pct = [
+                float(v)
+                for v in (
+                    plan.risk_pct_equity,
+                    cap_plan.max_single_trade_risk_pct,
+                    float(self.policy.max_risk_per_trade_pct) if self.policy.max_risk_per_trade_pct is not None else None,
+                    sym_budget.max_risk_pct if sym_budget else None,
+                )
+                if v is not None and float(v) > 0
+            ]
+            if risk_caps_pct:
+                # 始终严格执行“以损定仓”：即使硬风控未显式设置 maxRiskPerTradePct，也绝不允许突破计划与资金预算声明的单笔风险上限
+                effective_risk_pct = min(risk_caps_pct)
+                risk_usdt = equity * effective_risk_pct / 100.0
+                qty_by_risk = risk_usdt / stop_dist
+                quantity = min(qty_by_risk, qty_by_margin)
+                policy_risk_cap = (
+                    float(self.policy.max_risk_per_trade_pct)
+                    if self.policy.max_risk_per_trade_pct is not None
+                    else None
+                )
+                if (
+                    qty_by_risk < qty_by_margin
+                    and policy_risk_cap is not None
+                    and effective_risk_pct <= policy_risk_cap + 1e-9
+                    and float(plan.risk_pct_equity or 0.0) > policy_risk_cap * 1.25
+                ):
+                    risk_clamp_warning = (
+                        f"计划风险 {plan.risk_pct_equity:g}% 被硬风控 maxRiskPerTradePct={policy_risk_cap:g}% 缩量"
+                        f"（实际风控敞口 {round(risk_usdt, 2)}U）"
+                    )
+            else:
+                quantity = qty_by_margin
 
         # V8.1 小资金账户防死锁兜底（如 100U 账户在回撤防御/B级区间边界叠宽 4H 止损时，按比例算出的名义额略低于 10U 最小下单额）：
         # 只要抬升至最小下单额（+2% 缓冲）后仍严格满足：① 可用保证金预算内；② 实际止损亏损额 <= 硬风控 max_risk_per_trade_pct，

@@ -6,8 +6,8 @@ export type ExchangeCode = 'binance' | 'okx' | 'bybit'
 /** Agent 运行状态 */
 export type AgentStatus = 'running' | 'stopped'
 
-/** 交易风格 */
-export type TradingStyle = 'conservative' | 'balanced' | 'aggressive'
+/** 交易风格（四档实际杠杆区间） */
+export type TradingStyle = 'conservative' | 'balanced' | 'aggressive' | 'ultra_aggressive'
 
 /** 市场模式 */
 export type MarketMode = 'auto' | 'trend_only' | 'range_only'
@@ -285,13 +285,14 @@ export interface ActionPlanItem {
   scenario_group: string
   scenario_name: string
   direction: 'long' | 'short'
-  trigger_type: 'pullback_zone' | 'breakout_above' | 'breakdown_below'
+  trigger_type: 'pullback_zone' | 'zone_rejection' | 'breakout_above' | 'breakdown_below'
   entry_zone_low: number
   entry_zone_high: number
   order_type: 'market' | 'limit' | 'post_only'
   require_confirmation?: boolean
   risk_pct_equity: number
   requested_leverage: number
+  target_effective_leverage?: number | null
   stop_loss_price: number
   tp1_price?: number | null
   tp1_close_ratio: number

@@ -29,10 +29,11 @@ class StrategyType(str, PyEnum):
 
 
 class TradingStyle(str, PyEnum):
-    """交易风格"""
-    CONSERVATIVE = "conservative"  # 稳定
-    BALANCED = "balanced"          # 均衡
-    AGGRESSIVE = "aggressive"      # 激进
+    """交易风格（决定账户实际杠杆区间）"""
+    CONSERVATIVE = "conservative"          # 保守：≤ 1x 实际杠杆（0 附加杠杆 / 现货等价）
+    BALANCED = "balanced"                  # 平衡：0 ~ 5x 实际杠杆
+    AGGRESSIVE = "aggressive"              # 激进：5 ~ 10x 实际杠杆
+    ULTRA_AGGRESSIVE = "ultra_aggressive"  # 超激进：≥ 20x 实际杠杆（上限 ≤ maxLeverage）
 
 
 class TradingCycle(str, PyEnum):

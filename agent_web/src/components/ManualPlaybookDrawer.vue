@@ -112,9 +112,10 @@
                   <el-col :span="6">
                     <el-form-item label="触发方式">
                       <el-select v-model="p.trigger_type" style="width: 100%">
-                        <el-option label="回踩/反抽区间" value="pullback_zone" />
-                        <el-option label="放量上破追进" value="breakout_above" />
-                        <el-option label="放量下破追进" value="breakdown_below" />
+                        <el-option label="结构带右侧确认" value="zone_rejection" />
+                        <el-option label="回踩/反抽区间挂单" value="pullback_zone" />
+                        <el-option label="实体上破确认" value="breakout_above" />
+                        <el-option label="实体下破确认" value="breakdown_below" />
                       </el-select>
                     </el-form-item>
                   </el-col>
@@ -371,7 +372,7 @@ interface EditablePlan {
   symbol: string
   scenario_name: string
   direction: 'long' | 'short'
-  trigger_type: 'pullback_zone' | 'breakout_above' | 'breakdown_below'
+  trigger_type: 'pullback_zone' | 'zone_rejection' | 'breakout_above' | 'breakdown_below'
   entry_zone_low: number | undefined
   entry_zone_high: number | undefined
   stop_loss_price: number | undefined

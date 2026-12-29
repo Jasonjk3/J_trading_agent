@@ -1050,7 +1050,16 @@ class LiveTradingScheduler:
                     kw in err_lower
                     for kw in ("timeout", "超时", "网络", "connect", "状态未知", "500", "502", "503")
                 )
-                if is_resting_limit_dec and not is_transport_or_system_err:
+                is_api_auth_or_perm_err = any(
+                    kw in err_lower
+                    for kw in (
+                        "50120", "50123", "50111", "50113", "50101",
+                        "http错误: 401", "http错误: 403",
+                        "doesn't have permission", "does not have trading permission",
+                        "invalid api", "api key",
+                    )
+                )
+                if is_resting_limit_dec and not is_transport_or_system_err and not is_api_auth_or_perm_err:
                     # 单个计划预挂限价单的业务拦截（如余额不足/已有挂单/风控拦截）仅记录在计划状态上，
                     # 不应触发全 Agent 冷却而导致在持仓止损/TP1 守望失明
                     logger.warning(

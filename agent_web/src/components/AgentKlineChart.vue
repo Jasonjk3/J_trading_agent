@@ -18,19 +18,6 @@
           </button>
         </div>
 
-        <el-tooltip :content="marketSourceTooltip" placement="bottom">
-          <button
-            type="button"
-            class="market-source-badge"
-            :class="[`is-${selectedEnv}`, { 'is-comparing': isComparingEnv }]"
-            @click="toggleMarketEnv"
-          >
-            <span class="msb-dot" />
-            <span>{{ selectedEnv === 'sandbox' ? '模拟盘' : '实盘' }}</span>
-            <span v-if="isComparingEnv" class="msb-cmp">对比中</span>
-          </button>
-        </el-tooltip>
-
         <div class="ticker-strip">
           <span class="ticker-price" :class="changeClass">
             {{ formatDynamicPrice(liveLatestPrice) }}
@@ -38,9 +25,16 @@
           <span v-if="change24hNum !== null" class="ticker-change" :class="changeClass">
             {{ change24hNum >= 0 ? '+' : '' }}{{ change24hNum.toFixed(2) }}%
           </span>
-          <span v-if="indicators?.recommendation" class="trend-chip" :class="`is-${indicators.recommendation}`">
-            {{ trendLabel(indicators.recommendation) }}
-          </span>
+          <el-tooltip v-if="isComparingEnv" :content="marketSourceTooltip" placement="bottom">
+            <button
+              type="button"
+              class="market-source-badge is-comparing"
+              :class="`is-${selectedEnv}`"
+              @click="toggleMarketEnv"
+            >
+              <span>{{ selectedEnv === 'sandbox' ? '模拟盘对比' : '实盘对比' }}</span>
+            </button>
+          </el-tooltip>
         </div>
       </div>
 
@@ -581,12 +575,6 @@ const activeBarReadout = computed(() => {
   }
 })
 
-function trendLabel(rec?: string): string {
-  if (rec === 'bullish') return '技术偏多'
-  if (rec === 'bearish') return '技术偏空'
-  return '区间震荡'
-}
-
 function formatKlineTime(raw: string, interval: MarketInterval): string {
   const num = Number(raw)
   const date = Number.isFinite(num) && num > 1e9 ? new Date(num) : new Date(raw)
@@ -624,20 +612,22 @@ function makePriceMarkLine(
     lineStyle: {
       color,
       type: lineType,
-      width: emphasized ? 1.8 : 1.2,
-      opacity: emphasized ? 0.96 : 0.82,
+      width: emphasized ? 1.5 : 1,
+      opacity: emphasized ? 0.9 : 0.48,
     },
     label: {
       show: true,
       position: labelPos,
       distance: [4, 2],
       formatter: `${label} ${formatDynamicPrice(price)}`,
-      color: '#FFFFFF',
-      backgroundColor: color,
+      color: emphasized ? '#FFFFFF' : color,
+      backgroundColor: emphasized ? color : '#FFFFFF',
+      borderColor: emphasized ? color : color,
+      borderWidth: emphasized ? 0 : 0.6,
       fontSize: 10,
       fontWeight: 600,
-      padding: [2, 5],
-      borderRadius: 3,
+      padding: [2, 6],
+      borderRadius: 4,
     },
   }
 }
@@ -757,29 +747,27 @@ function buildOverlayMarks() {
       const isFocused = Boolean(props.focusedPlanId && props.focusedPlanId === plan.plan_id)
       const isLong = plan.direction === 'long'
       const isInPosition = plan.status === 'in_position' || plan.status === 'tp1_hit'
-      const zoneColor = isLong ? 'rgba(22, 163, 74, 0.08)' : 'rgba(220, 38, 38, 0.08)'
-      const borderColor = isLong ? '#16A34A' : '#DC2626'
+      const zoneColor = isFocused ? 'rgba(20, 20, 22, 0.08)' : 'rgba(20, 20, 22, 0.035)'
       const low = Number(plan.entry_zone_low)
       const high = Number(plan.entry_zone_high)
       const dirTag = isLong ? '多' : '空'
-      const gradePrefix = plan.sniper_grade ? `${plan.sniper_grade.slice(0, 2)}·` : ''
       if (!isInPosition && low > 0 && high > 0) {
         markAreas.push([
           {
-            name: `${gradePrefix}挂${dirTag}区 ${formatDynamicPrice(low)}-${formatDynamicPrice(high)}`,
+            name: `入场${dirTag} ${formatDynamicPrice(low)}–${formatDynamicPrice(high)}`,
             yAxis: Math.min(low, high),
             itemStyle: {
               color: zoneColor,
-              borderColor,
-              borderWidth: isFocused ? 1.5 : 0.9,
+              borderColor: 'rgba(20, 20, 22, 0.22)',
+              borderWidth: isFocused ? 1.2 : 0.7,
               borderType: 'dashed',
             },
             label: {
               show: true,
               position: 'insideLeft',
-              color: borderColor,
+              color: '#52525B',
               fontSize: 10,
-              fontWeight: 600,
+              fontWeight: 500,
               padding: [2, 6],
             },
           },
@@ -1327,12 +1315,12 @@ function renderChart() {
           start: zoomState.start,
           end: zoomState.end,
           showDetail: false,
-          borderColor: '#E2E8F0',
-          fillerColor: 'rgba(37, 99, 235, 0.12)',
-          handleStyle: { color: '#2563EB', borderColor: '#2563EB' },
+          borderColor: '#ECECEF',
+          fillerColor: 'rgba(20, 20, 22, 0.08)',
+          handleStyle: { color: '#141416', borderColor: '#141416' },
           dataBackground: {
-            lineStyle: { color: '#94A3B8', width: 1 },
-            areaStyle: { color: '#F1F5F9' },
+            lineStyle: { color: '#A1A1AA', width: 1 },
+            areaStyle: { color: '#F4F4F6' },
           },
         },
       ],
@@ -1491,7 +1479,7 @@ defineExpose({
 .kline-terminal-card {
   background: var(--color-bg-card);
   border: 1px solid var(--color-border);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
@@ -1504,7 +1492,7 @@ defineExpose({
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 10px;
-  padding: 8px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--color-border-light);
   background: #FFFFFF;
 }
@@ -1512,28 +1500,28 @@ defineExpose({
 .kline-menu-btn {
   display: inline-flex;
   align-items: center;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--color-border);
-  background: #F8FAFC;
-  color: #334155;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #E4E4E7;
+  background: #FFFFFF;
+  color: #3F3F46;
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   transition: all 0.14s ease;
 }
 
 .kline-menu-btn:hover {
-  background: #EEF2FF;
-  border-color: #BFDBFE;
-  color: #1D4ED8;
+  background: #F4F4F5;
+  border-color: #D4D4D8;
+  color: #111113;
 }
 
 .kline-menu-btn.is-accent {
-  color: #1D4ED8;
-  background: #EFF6FF;
-  border-color: #BFDBFE;
+  color: #111113;
+  background: #F4F4F6;
+  border-color: #E4E4E7;
 }
 
 .kline-pop-body {
@@ -1759,9 +1747,8 @@ defineExpose({
 
 .tf-group {
   display: inline-flex;
-  background: var(--color-bg-secondary);
-  border: 1px solid var(--color-border);
-  border-radius: 7px;
+  background: #F4F4F6;
+  border-radius: 8px;
   padding: 2px;
   gap: 2px;
 }
@@ -1769,11 +1756,11 @@ defineExpose({
 .tf-btn {
   border: none;
   background: transparent;
-  padding: 3px 9px;
-  border-radius: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
   font-size: 11.5px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
+  font-weight: 500;
+  color: var(--color-text-muted);
   cursor: pointer;
   transition: all 0.14s ease;
 }
@@ -1784,8 +1771,9 @@ defineExpose({
 
 .tf-btn.is-active {
   background: #FFFFFF;
-  color: var(--color-primary);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  color: var(--color-text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(9, 9, 11, 0.06);
 }
 
 .toolbar-chip {

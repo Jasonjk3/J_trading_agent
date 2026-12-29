@@ -403,7 +403,12 @@ function getExchangeText(exchange?: ExchangeCode) {
 }
 
 function getTradingStyleText(style?: TradingStyle) {
-  const map: Record<TradingStyle, string> = { conservative: '保守型', balanced: '平衡型', aggressive: '激进型' }
+  const map: Record<TradingStyle, string> = {
+    conservative: '保守（≤1x 实际杠杆）',
+    balanced: '平衡（0~5x 实际杠杆）',
+    aggressive: '激进（5~10x 实际杠杆）',
+    ultra_aggressive: '超激进（≥20x 实际杠杆）',
+  }
   return style ? map[style] : '-'
 }
 
@@ -414,7 +419,12 @@ function getMarketModeText(mode?: StrategyConfig['marketMode']) {
 
 function getRangeRuleText(cfg?: StrategyConfig) {
   if (!cfg) return '-'
-  const styleMap: Record<NonNullable<StrategyConfig['tradingStyle']>, string> = { conservative: '稳健预设', balanced: '均衡预设', aggressive: '积极预设' }
+  const styleMap: Record<NonNullable<StrategyConfig['tradingStyle']>, string> = {
+    conservative: '保守预设',
+    balanced: '平衡预设',
+    aggressive: '激进预设',
+    ultra_aggressive: '超激进预设',
+  }
   return `${styleMap[cfg.tradingStyle ?? 'balanced']} · 震荡细节由系统自动设定`
 }
 

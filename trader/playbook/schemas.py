@@ -170,6 +170,12 @@ def compute_capital_snapshot(
     peak_equity = _dec(getattr(account, "peak_equity", equity), str(equity))
     if peak_equity < equity:
         peak_equity = equity
+    raw_realized_peak = getattr(account, "peak_realized_equity", None)
+    peak_for_dd = (
+        _dec(raw_realized_peak, str(equity))
+        if raw_realized_peak is not None
+        else peak_equity
+    )
 
     positions = list(account.get_all_positions() or []) if hasattr(account, "get_all_positions") else []
     margin_used = sum(
@@ -178,8 +184,8 @@ def compute_capital_snapshot(
     )
     margin_usage_pct = (margin_used / equity * Decimal("100")) if equity > 0 else Decimal("0")
     drawdown_pct = (
-        max(Decimal("0"), (peak_equity - equity) / peak_equity * Decimal("100"))
-        if peak_equity > 0 else Decimal("0")
+        max(Decimal("0"), (peak_for_dd - equity) / peak_for_dd * Decimal("100"))
+        if peak_for_dd > 0 else Decimal("0")
     )
 
     target_cfg = cfg.get("targetProfit") if isinstance(cfg.get("targetProfit"), dict) else {}
@@ -410,7 +416,7 @@ def build_goal_roadmap(
         # 保守 1x 风格适当放宽 1-2 波，仍严格不超过 8 个核心主波段
         if max_lev <= 1.0 and rem_return_pct > 30.0:
             base_waves = min(8, base_waves + 1)
-        elif trading_style == "aggressive" and base_waves >= 4:
+        elif trading_style in {"aggressive", "ultra_aggressive"} and base_waves >= 4:
             base_waves = max(3, base_waves - 1)
         planned_waves = max(1, min(8, int(base_waves)))
         # 考虑复利效应：首波合理盈利目标既参考均值，也不脱离当前账户大波段（8%~12% 价格空间）能力
@@ -640,13 +646,14 @@ class ActionPlanItem(BaseModel):
     scenario_group: str = ""
     scenario_name: str = ""
     direction: Literal["long", "short"]
-    trigger_type: Literal["pullback_zone", "breakout_above", "breakdown_below"] = "pullback_zone"
+    trigger_type: Literal["pullback_zone", "zone_rejection", "breakout_above", "breakdown_below"] = "pullback_zone"
     entry_zone_low: float = Field(gt=0.0)
     entry_zone_high: float = Field(gt=0.0)
     order_type: Literal["market", "limit"] = "market"
     require_confirmation: bool = False
-    risk_pct_equity: float = Field(gt=0.0, le=50.0)
+    risk_pct_equity: float = Field(gt=0.0, le=100.0)
     requested_leverage: float = Field(default=2.0, ge=1.0, le=125.0)
+    target_effective_leverage: Optional[float] = Field(default=None, gt=0.0, le=125.0)
     stop_loss_price: float = Field(gt=0.0)
     tp1_price: Optional[float] = Field(default=None, gt=0.0)
     tp1_close_ratio: float = Field(default=0.5, gt=0.0, le=1.0)
@@ -893,23 +900,36 @@ def estimate_action_plan_economics(
             "goal_contribution_pct": 0.0,
         }
 
-    qty_by_margin = (effective_margin * leverage) / entry_mid
-    risk_caps_pct = [
-        float(v)
-        for v in (
-            plan.risk_pct_equity,
-            capital_plan.max_single_trade_risk_pct,
-            float(policy.max_risk_per_trade_pct) if (policy is not None and policy.max_risk_per_trade_pct is not None) else None,
-            sym_budget.max_risk_pct if sym_budget else None,
-        )
-        if v is not None and float(v) > 0
-    ]
-    if risk_caps_pct:
-        effective_risk_pct = min(risk_caps_pct)
-        qty_by_risk = (equity * effective_risk_pct / 100.0) / stop_dist
-        qty = min(qty_by_risk, qty_by_margin)
+    target_eff_lev = getattr(plan, "target_effective_leverage", None)
+    if target_eff_lev is not None and float(target_eff_lev) > 0:
+        # 四档实际杠杆模式：按账户目标实际杠杆核算真实名义仓位，并以可用保证金 95% 安全缓冲封顶
+        eff_margin_cap = min(available * 0.95, equity * float(policy.max_margin_usage_pct) / 100.0) if policy is not None else available * 0.95
+        if policy is not None and policy.max_order_margin is not None and float(policy.max_order_margin) > 0:
+            eff_margin_cap = min(eff_margin_cap, float(policy.max_order_margin))
+        qty_by_style = (equity * float(target_eff_lev)) / entry_mid
+        qty_by_margin_sniper = (max(0.0, eff_margin_cap) * leverage) / entry_mid
+        qty = min(qty_by_style, qty_by_margin_sniper)
+        if policy is not None and policy.max_risk_per_trade_pct is not None and float(policy.max_risk_per_trade_pct) > 0:
+            qty_by_hard_risk = (equity * float(policy.max_risk_per_trade_pct) / 100.0) / stop_dist
+            qty = min(qty, qty_by_hard_risk)
     else:
-        qty = qty_by_margin
+        qty_by_margin = (effective_margin * leverage) / entry_mid
+        risk_caps_pct = [
+            float(v)
+            for v in (
+                plan.risk_pct_equity,
+                capital_plan.max_single_trade_risk_pct,
+                float(policy.max_risk_per_trade_pct) if (policy is not None and policy.max_risk_per_trade_pct is not None) else None,
+                sym_budget.max_risk_pct if sym_budget else None,
+            )
+            if v is not None and float(v) > 0
+        ]
+        if risk_caps_pct:
+            effective_risk_pct = min(risk_caps_pct)
+            qty_by_risk = (equity * effective_risk_pct / 100.0) / stop_dist
+            qty = min(qty_by_risk, qty_by_margin)
+        else:
+            qty = qty_by_margin
 
     if policy is not None and policy.max_order_notional is not None and float(policy.max_order_notional) > 0:
         qty = min(qty, float(policy.max_order_notional) / entry_mid)
@@ -1162,7 +1182,7 @@ class EntryConfirmationResult(BaseModel):
     adjusted_stop_loss_price: Optional[float] = Field(default=None, gt=0.0)
     adjusted_tp1_price: Optional[float] = Field(default=None, gt=0.0)
     adjusted_tp2_price: Optional[float] = Field(default=None, gt=0.0)
-    adjusted_risk_pct: Optional[float] = Field(default=None, gt=0.0, le=50.0)
+    adjusted_risk_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0)
     adjusted_leverage: Optional[float] = Field(default=None, ge=1.0, le=125.0)
     wait_minutes: Optional[int] = Field(default=None, ge=5, le=720)
     wait_for_timeframe_close: Optional[Literal["15m", "1h", "4h"]] = None

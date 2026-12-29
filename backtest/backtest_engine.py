@@ -854,6 +854,7 @@ class BacktestEngine:
                 "total_funding": str(acct.total_funding),
                 "max_drawdown": str(acct.max_drawdown),
                 "peak_equity": str(acct.peak_equity),
+                "peak_realized_equity": str(getattr(acct, "peak_realized_equity", acct.peak_equity)),
                 "positions": positions_data,
                 "trades": trades_data,
                 "equity_history": equity_history_data,
@@ -887,6 +888,7 @@ class BacktestEngine:
         acct.total_funding = Decimal(str(acct_data.get("total_funding", "0")))
         acct.max_drawdown = Decimal(str(acct_data.get("max_drawdown", "0")))
         acct.peak_equity = Decimal(str(acct_data.get("peak_equity", acct.initial_capital)))
+        acct.peak_realized_equity = Decimal(str(acct_data.get("peak_realized_equity", acct.peak_equity)))
 
         acct.positions = {}
         for p in acct_data.get("positions") or []:

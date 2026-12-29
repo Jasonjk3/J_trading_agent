@@ -584,6 +584,8 @@ class StrategyConfigSchema(BaseModel):
             self.maxLeverage = 1.0
         elif self.tradingStyle == TradingStyle.AGGRESSIVE and self.maxLeverage < 2:
             raise ValueError("激进交易风格必须允许至少 2x 杠杆")
+        elif self.tradingStyle == TradingStyle.ULTRA_AGGRESSIVE and self.maxLeverage < 20:
+            raise ValueError("超激进交易风格必须允许至少 20x 杠杆")
         if self.maxOrderAmount is not None and self.maxOrderAmount * self.maxLeverage < self.minOrderAmount:
             raise ValueError("单笔最大保证金乘以最大杠杆不能小于单笔最小交易金额")
         return self
@@ -599,7 +601,13 @@ class StrategyConfigSchema(BaseModel):
         derived = {}
         
         # 根据交易风格推导参数
-        if self.tradingStyle == TradingStyle.AGGRESSIVE:
+        if self.tradingStyle == TradingStyle.ULTRA_AGGRESSIVE:
+            derived["maxPositionRatio"] = 90.0       # 最大持仓比例
+            derived["maxDailyTrades"] = 100          # 单日最大交易次数
+            derived["priceDeviationUpper"] = 2.5     # 挂单价格偏离上限
+            derived["priceDeviationLower"] = 2.5     # 挂单价格偏离下限
+            derived["leverage"] = min(25.0, float(self.maxLeverage))
+        elif self.tradingStyle == TradingStyle.AGGRESSIVE:
             derived["maxPositionRatio"] = 50.0       # 最大持仓比例
             derived["maxDailyTrades"] = 100          # 单日最大交易次数
             derived["priceDeviationUpper"] = 2.0     # 挂单价格偏离上限

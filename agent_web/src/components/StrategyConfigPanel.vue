@@ -52,7 +52,7 @@
               </div>
               <p class="section-kicker" style="margin: 6px 0 0">
                 唯一顶级主脑专注 4H/1D 大波段 → 直接挂出交易所 Maker 限价单 + 原生 OCO，省去盘中二次终审与情绪干预；
-                仓位按三维公式确定性缩放：<b>实际风险 = 基准风险 × 1D顺逆共振(1.0 / 0.75 / 0.5) × 资金阶段(1.0 / 0.5)</b>。
+                仓位由<b>四档交易风格（实际杠杆区间）× 1D顺逆共振 × 资金阶段</b>确定性算仓，并自动匹配最优安全逐仓倍数与防爆仓止损护栏。
               </p>
             </div>
             <el-switch
@@ -198,45 +198,41 @@
           </el-row>
 
           <el-row :gutter="24">
-            <el-col :xs="24" :md="12">
-              <el-form-item label="4. 单笔基准风险（R_base）">
-                <div class="input-with-unit">
-                  <el-input-number
-                    v-model="baseRiskPerTradePct"
-                    :min="0.5"
-                    :max="15"
-                    :precision="2"
-                    :step="0.5"
-                    controls-position="right"
-                  />
-                  <span class="input-unit">%</span>
-                </div>
+            <el-col :xs="24" :md="14">
+              <el-form-item label="4. 交易风格（决定账户实际杠杆区间）" prop="tradingStyle">
+                <el-radio-group v-model="form.tradingStyle" class="compact-radio-group">
+                  <el-radio-button value="conservative">保守 ≤1x</el-radio-button>
+                  <el-radio-button value="balanced">平衡 0~5x</el-radio-button>
+                  <el-radio-button value="aggressive">激进 5~10x</el-radio-button>
+                  <el-radio-button value="ultra_aggressive">超激进 ≥20x</el-radio-button>
+                </el-radio-group>
                 <div class="field-hint">
-                  顺大势 A级 <b>{{ baseRiskPerTradePct.toFixed(2) }}%</b> ·
-                  区间 B级 <b>{{ (baseRiskPerTradePct * 0.75).toFixed(2) }}%</b> ·
-                  逆大势 C级 <b>{{ (baseRiskPerTradePct * 0.5).toFixed(2) }}%</b>（连损≥2笔再自动×0.5）
+                  {{ effectiveLeveragePreview }}
                 </div>
               </el-form-item>
             </el-col>
 
-            <el-col :xs="24" :md="12">
-              <el-form-item label="5. 最大杠杆上限" prop="maxLeverage">
+            <el-col :xs="24" :md="10">
+              <el-form-item label="5. 最大杠杆上限（maxLeverage）" prop="maxLeverage">
                 <el-select
                   v-model="form.maxLeverage"
                   placeholder="选择最大杠杆"
                   style="width: 100%"
                   :disabled="form.tradingStyle === 'conservative'"
                 >
-                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive'" />
-                  <el-option :value="2" label="2x" />
-                  <el-option :value="3" label="3x" />
-                  <el-option :value="5" label="5x（推荐）" />
-                  <el-option :value="8" label="8x" />
-                  <el-option :value="10" label="10x" />
+                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive' || form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="2" label="2x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="3" label="3x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="5" label="5x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="8" label="8x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="10" label="10x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="15" label="15x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
                   <el-option :value="20" label="20x" />
+                  <el-option :value="25" label="25x" />
+                  <el-option :value="30" label="30x" />
                   <el-option :value="50" label="50x" />
                 </el-select>
-                <div class="field-hint">顺势 A级可用至上限；区间 B级自动封顶 4x；逆势 C级自动封顶 3x。</div>
+                <div class="field-hint">{{ leveragePolicyHint }}</div>
               </el-form-item>
             </el-col>
           </el-row>
@@ -337,13 +333,21 @@
 
           <el-row :gutter="24">
             <el-col :xs="24" :md="12">
-              <el-form-item label="交易风格" prop="tradingStyle">
-                <el-radio-group v-model="form.tradingStyle" class="compact-radio-group">
-                  <el-radio-button value="conservative">稳健 (1x)</el-radio-button>
-                  <el-radio-button value="balanced">均衡</el-radio-button>
-                  <el-radio-button value="aggressive">激进 (≥2x)</el-radio-button>
-                </el-radio-group>
-                <div class="field-hint">{{ leveragePolicyHint }}</div>
+              <el-form-item label="单笔基准风险（R_base，仅非极简/兼容模式参考）">
+                <div class="input-with-unit">
+                  <el-input-number
+                    v-model="baseRiskPerTradePct"
+                    :min="0.5"
+                    :max="15"
+                    :precision="2"
+                    :step="0.5"
+                    controls-position="right"
+                  />
+                  <span class="input-unit">%</span>
+                </div>
+                <div class="field-hint">
+                  极简狙击模式已改用上方「四档交易风格实际杠杆」直接算仓；此参数仅在关闭极简模式时生效。
+                </div>
               </el-form-item>
             </el-col>
 
@@ -824,20 +828,26 @@
                 <el-radio-group v-model="form.tradingStyle" class="style-radio-group">
                   <el-radio-button value="conservative">
                     <div class="style-option">
-                      <span class="style-name">稳定</span>
-                      <span class="style-desc">低风险，仅允许 1x</span>
+                      <span class="style-name">保守</span>
+                      <span class="style-desc">≤1x 无附加杠杆</span>
                     </div>
                   </el-radio-button>
                   <el-radio-button value="balanced">
                     <div class="style-option">
-                      <span class="style-name">均衡</span>
-                      <span class="style-desc">杠杆可用可不用</span>
+                      <span class="style-name">平衡</span>
+                      <span class="style-desc">0~5x 实际杠杆</span>
                     </div>
                   </el-radio-button>
                   <el-radio-button value="aggressive">
                     <div class="style-option">
                       <span class="style-name">激进</span>
-                      <span class="style-desc">每笔至少使用 2x</span>
+                      <span class="style-desc">5~10x 实际杠杆</span>
+                    </div>
+                  </el-radio-button>
+                  <el-radio-button value="ultra_aggressive">
+                    <div class="style-option">
+                      <span class="style-name">超激进</span>
+                      <span class="style-desc">≥20x 实际杠杆</span>
                     </div>
                   </el-radio-button>
                 </el-radio-group>
@@ -870,12 +880,15 @@
                   style="width: 100%"
                   :disabled="form.tradingStyle === 'conservative'"
                 >
-                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive'" />
-                  <el-option :value="2" label="2x" />
-                  <el-option :value="3" label="3x" />
-                  <el-option :value="5" label="5x" />
-                  <el-option :value="10" label="10x" />
+                  <el-option :value="1" label="1x（无杠杆）" :disabled="form.tradingStyle === 'aggressive' || form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="2" label="2x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="3" label="3x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="5" label="5x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="10" label="10x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
+                  <el-option :value="15" label="15x" :disabled="form.tradingStyle === 'ultra_aggressive'" />
                   <el-option :value="20" label="20x" />
+                  <el-option :value="25" label="25x" />
+                  <el-option :value="30" label="30x" />
                   <el-option :value="50" label="50x" />
                 </el-select>
                 <div class="field-hint">{{ leveragePolicyHint }}</div>
@@ -1220,6 +1233,7 @@ const stylePresets: Record<TradingStyle, { rangeLong: number; rangeShort: number
   conservative: { rangeLong: 32, rangeShort: 68, tolerance: 0.003, takeProfitMode: 'mid_band' },
   balanced: { rangeLong: 35, rangeShort: 65, tolerance: 0.005, takeProfitMode: 'mid_band' },
   aggressive: { rangeLong: 38, rangeShort: 62, tolerance: 0.008, takeProfitMode: 'opposite_band' },
+  ultra_aggressive: { rangeLong: 40, rangeShort: 60, tolerance: 0.01, takeProfitMode: 'opposite_band' },
 }
 
 function applyStylePreset(style: TradingStyle) {
@@ -1255,13 +1269,16 @@ function normalizeStrategyConfig(raw: StrategyConfig): StrategyConfig {
   if (config.tradingStyle === 'conservative') {
     config.maxLeverage = 1
   } else if (config.tradingStyle === 'aggressive' && Number(config.maxLeverage || 1) < 2) {
-    config.maxLeverage = 2
+    config.maxLeverage = 10
+  } else if (config.tradingStyle === 'ultra_aggressive' && Number(config.maxLeverage || 1) < 20) {
+    config.maxLeverage = 25
   }
   if (config.maxPositionRatio == null) {
     const styleDefaults: Record<TradingStyle, number> = {
       conservative: 20,
-      balanced: 30,
-      aggressive: 50,
+      balanced: 60,
+      aggressive: 90,
+      ultra_aggressive: 95,
     }
     config.maxPositionRatio = styleDefaults[config.tradingStyle || 'balanced']
   }
@@ -1417,28 +1434,69 @@ const defaultConfig: StrategyConfig = {
 const form = reactive<StrategyConfig>({ ...defaultConfig })
 
 const leveragePolicyHint = computed(() => {
+  const maxLev = Number(form.maxLeverage || 1)
+  if (form.tradingStyle === 'ultra_aggressive') {
+    return `超激进实际杠杆 20x ~ ${Math.max(20, maxLev)}x（严格 ≤ maxLeverage），并自动校核止损严禁超出预估强平线。`
+  }
   if (form.tradingStyle === 'aggressive') {
-    return `激进风格每笔开仓/加仓必须申请 2x 至 ${form.maxLeverage}x；RiskKernel 仍可按风险缩量。`
+    return `激进实际杠杆 ${Math.min(5, maxLev)}x ~ ${Math.min(10, maxLev)}x；建议 maxLeverage 设为 10x~20x 留足强平缓冲。`
   }
   if (form.tradingStyle === 'conservative') {
-    return '稳定风格固定 1x，LLM 和执行层均不允许使用杠杆。'
+    return '保守风格固定 1x（0 附加实际杠杆 / 现货等价），名义仓位不超过本金。'
   }
-  return `均衡风格可逐单选择 1x 至 ${form.maxLeverage}x，允许不使用杠杆。`
+  return `平衡实际杠杆 0 ~ ${Math.min(5, maxLev)}x；引擎自动匹配安全逐仓倍数以最大化强平距离。`
+})
+
+const effectiveLeveragePreview = computed(() => {
+  const maxLev = Math.max(1, Number(form.maxLeverage || 5))
+  const ddCap = Number(hardRiskMaxDrawdownPct.value || 8)
+  if (form.tradingStyle === 'conservative') {
+    return `0 附加实际杠杆（现货等价）：A级 1.0x · B级 0.75x · C级 0.50x（单笔止损封顶 ≤3% · 回撤熔断 ${ddCap}%）`
+  }
+  if (form.tradingStyle === 'balanced') {
+    const bMax = Math.min(5, maxLev)
+    const a = bMax
+    const b = Number((bMax * 0.75).toFixed(2))
+    const c = Number(Math.max(0.5, bMax * 0.5).toFixed(2))
+    return `实际杠杆 0~${bMax}x：A级 ${a}x · B级 ${b}x · C级 ${c}x（单笔止损封顶 ≤6% · 回撤熔断 ${ddCap}%）`
+  }
+  if (form.tradingStyle === 'aggressive') {
+    const bMin = Math.min(5, maxLev)
+    const bMax = Math.min(10, maxLev)
+    const mid = Number(((bMin + bMax) / 2).toFixed(2))
+    return `实际杠杆 ${bMin}~${bMax}x：A级 ${bMax}x · B级 ${mid}x · C级 ${bMin}x（单笔止损封顶 ≤10% · 回撤熔断 ${ddCap}%）`
+  }
+  const uMin = Math.min(20, maxLev)
+  const uMax = Math.max(uMin, maxLev)
+  const uMid = Number(((uMin + uMax) / 2).toFixed(2))
+  return `极高风险 · 实际杠杆 ${uMin}~${uMax}x：A级 ${uMax}x · B级 ${uMid}x · C级 ${uMin}x（强制防爆仓止损收紧 · 回撤熔断 ${ddCap}%）`
 })
 
 function applyLeveragePolicy(style: TradingStyle) {
+  const curDd = Number(hardRiskMaxDrawdownPct.value || 8)
   if (style === 'conservative') {
     form.maxLeverage = 1
-  } else if (style === 'aggressive' && Number(form.maxLeverage || 1) < 2) {
-    form.maxLeverage = 2
+    if (curDd > 15 || curDd === 8) hardRiskMaxDrawdownPct.value = 10
+  } else if (style === 'balanced') {
+    if (Number(form.maxLeverage || 1) < 5) form.maxLeverage = 10
+    if (curDd < 15) hardRiskMaxDrawdownPct.value = 20
+  } else if (style === 'aggressive') {
+    if (Number(form.maxLeverage || 1) < 10) form.maxLeverage = 15
+    if (Number(form.maxPositionRatio || 0) < 90) form.maxPositionRatio = 90
+    if (curDd < 25) hardRiskMaxDrawdownPct.value = 35
+  } else if (style === 'ultra_aggressive') {
+    if (Number(form.maxLeverage || 1) < 20) form.maxLeverage = 25
+    if (Number(form.maxPositionRatio || 0) < 95) form.maxPositionRatio = 95
+    if (curDd < 40) hardRiskMaxDrawdownPct.value = 50
   }
 }
 
 function selectDecisionMode(mode: 'trader' | 'rule') {
   form.decisionMode = mode
   if (mode === 'trader') {
-    // CIO 模式下取消旧“交易风格”的硬杠杆限制，交由 CIO 在 1x ~ maxLeverage 内自主决策
-    form.tradingStyle = 'balanced'
+    if (!form.tradingStyle) {
+      form.tradingStyle = 'balanced'
+    }
     updateTraderConfigField('usePlaybook', true)
   } else {
     form.decisionLlmModelId = undefined

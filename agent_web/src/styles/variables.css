@@ -1,72 +1,72 @@
 :root {
-  /* QuantTrader 2026 — light, calm and precise */
-  --color-bg-base: #F6F8FB;
+  /* Minimalist Fintech Workbench — crisp monochrome, restrained semantic color */
+  --color-bg-base: #FAFAFB;
   --color-bg-primary: #FFFFFF;
-  --color-bg-secondary: #F8FAFC;
+  --color-bg-secondary: #F4F4F6;
   --color-bg-elevated: #FFFFFF;
   --color-bg-card: #FFFFFF;
-  --color-bg-hover: #F1F5F9;
-  --color-bg-active: #EFF6FF;
+  --color-bg-hover: #F4F4F5;
+  --color-bg-active: #EFEFF2;
   --color-bg-input: #FFFFFF;
   --color-bg-input-focus: #FFFFFF;
 
-  --color-primary: #2563EB;
-  --color-primary-light: #3B82F6;
-  --color-primary-dark: #1D4ED8;
-  --color-primary-glow: rgba(37, 99, 235, 0.12);
-  --color-primary-ghost: #EFF6FF;
-  --color-primary-rgb: 37, 99, 235;
+  --color-primary: #141416;
+  --color-primary-light: #27272A;
+  --color-primary-dark: #09090B;
+  --color-primary-glow: rgba(20, 20, 22, 0.08);
+  --color-primary-ghost: #F4F4F6;
+  --color-primary-rgb: 20, 20, 22;
 
-  --color-accent: #2563EB;
-  --color-accent-light: #3B82F6;
-  --color-accent-glow: rgba(37, 99, 235, 0.12);
+  --color-accent: #141416;
+  --color-accent-light: #3F3F46;
+  --color-accent-glow: rgba(20, 20, 22, 0.08);
 
   --color-profit: #16A34A;
   --color-profit-light: #22C55E;
   --color-profit-bg: #F0FDF4;
-  --color-profit-border: #BBF7D0;
+  --color-profit-border: #DCFCE7;
   --color-loss: #DC2626;
   --color-loss-light: #EF4444;
   --color-loss-bg: #FEF2F2;
-  --color-loss-border: #FECACA;
-  --color-warning: #D97706;
-  --color-warning-light: #F59E0B;
+  --color-loss-border: #FEE2E2;
+  --color-warning: #B45309;
+  --color-warning-light: #D97706;
   --color-warning-bg: #FFFBEB;
-  --color-warning-border: #FDE68A;
-  --color-info: #2563EB;
-  --color-info-light: #3B82F6;
-  --color-info-bg: #EFF6FF;
-  --color-info-border: #BFDBFE;
+  --color-warning-border: #FEF3C7;
+  --color-info: #52525B;
+  --color-info-light: #71717A;
+  --color-info-bg: #F4F4F5;
+  --color-info-border: #E4E4E7;
   --color-success: #16A34A;
   --color-danger: #DC2626;
 
-  --color-text-primary: #0F172A;
-  --color-text-secondary: #475569;
-  --color-text-muted: #64748B;
-  --color-text-disabled: #94A3B8;
+  --color-text-primary: #111113;
+  --color-text-secondary: #52525B;
+  --color-text-muted: #71717A;
+  --color-text-disabled: #A1A1AA;
   --color-text-inverse: #FFFFFF;
 
-  --color-border: #E2E8F0;
-  --color-border-light: #F1F5F9;
-  --color-border-strong: #CBD5E1;
-  --color-border-active: #93C5FD;
+  --color-border: #ECECEF;
+  --color-border-light: #F2F2F5;
+  --color-border-strong: #D4D4D8;
+  --color-border-active: #141416;
 
   --radius-xs: 4px;
   --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-md: 9px;
+  --radius-lg: 14px;
   --radius-xl: 16px;
   --radius-2xl: 20px;
   --radius-full: 9999px;
 
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06);
-  --shadow-lg: 0 12px 28px rgba(15, 23, 42, 0.10);
-  --shadow-xl: 0 20px 44px rgba(15, 23, 42, 0.14);
-  --shadow-glow: 0 0 0 3px rgba(37, 99, 235, 0.12);
-  --shadow-glow-strong: 0 0 0 4px rgba(37, 99, 235, 0.14);
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.03);
-  --shadow-card-hover: 0 8px 22px rgba(15, 23, 42, 0.08);
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.03);
+  --shadow-md: 0 4px 12px rgba(9, 9, 11, 0.05);
+  --shadow-lg: 0 12px 28px rgba(9, 9, 11, 0.08);
+  --shadow-xl: 0 20px 44px rgba(9, 9, 11, 0.12);
+  --shadow-glow: 0 0 0 3px rgba(20, 20, 22, 0.08);
+  --shadow-glow-strong: 0 0 0 4px rgba(20, 20, 22, 0.10);
+  --shadow-card: 0 1px 2px rgba(9, 9, 11, 0.02);
+  --shadow-card-hover: 0 6px 18px rgba(9, 9, 11, 0.05);
 
   --spacing-xs: 4px;
   --spacing-sm: 8px;
@@ -76,7 +76,7 @@
   --spacing-2xl: 32px;
   --spacing-3xl: 48px;
 
-  --font-family-base: "PingFang SC", "PingFang TC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-family-base: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
 
   --font-size-xs: 11px;
   --font-size-sm: 12px;
@@ -97,26 +97,26 @@
   --line-height-normal: 1.5;
   --line-height-relaxed: 1.75;
 
-  --table-header-bg: #F8FAFC;
-  --table-header-color: #64748B;
+  --table-header-bg: #FAFAFB;
+  --table-header-color: #71717A;
   --table-header-font-size: 12px;
-  --table-header-font-weight: 600;
-  --table-row-height: 48px;
+  --table-header-font-weight: 500;
+  --table-row-height: 46px;
   --table-cell-padding-x: 16px;
   --table-cell-padding-y: 12px;
-  --table-border-color: #E2E8F0;
-  --table-row-hover-bg: #F8FAFC;
-  --table-row-stripe-bg: #FBFDFF;
-  --table-radius: 10px;
+  --table-border-color: #F1F1F3;
+  --table-row-hover-bg: #FAFAFB;
+  --table-row-stripe-bg: #FFFFFF;
+  --table-radius: 12px;
 
-  /* Legacy aliases intentionally resolve to solid colors: no gradients. */
-  --gradient-primary: #2563EB;
-  --gradient-accent: #2563EB;
+  /* Solid tokens only — no gradients */
+  --gradient-primary: #141416;
+  --gradient-accent: #141416;
   --gradient-card: #FFFFFF;
-  --gradient-border: #E2E8F0;
+  --gradient-border: #ECECEF;
   --gradient-profit: #16A34A;
   --gradient-loss: #DC2626;
-  --gradient-sidebar: #FFFFFF;
+  --gradient-sidebar: #F7F7F8;
 
   --transition-fast: 120ms cubic-bezier(0.2, 0, 0, 1);
   --transition-normal: 180ms cubic-bezier(0.2, 0, 0, 1);

@@ -175,6 +175,58 @@ def _extract_closed_bars(
     return out
 
 
+def _extract_closed_ohlcv_bars(
+    symbol: str,
+    timeframe: str,
+    snapshot: Any,
+    now_utc: datetime,
+) -> List[tuple[float, float, float, float, float, Optional[datetime]]]:
+    """提取指定标的与周期的已收盘 OHLCV 序列 [(open, high, low, close, volume, close_dt), ...]。"""
+    tf = str(timeframe or "1h").strip().lower()
+    tf_sec = _TF_SECONDS_MAP.get(tf, 3600)
+    multi_tf = getattr(snapshot, "multi_tf_klines", None) or {}
+    sym_map = multi_tf.get(symbol) if isinstance(multi_tf, dict) else None
+    raw_bars: Any = None
+    if isinstance(sym_map, dict):
+        raw_bars = sym_map.get(tf) or sym_map.get(tf.upper())
+    if not raw_bars:
+        klines = getattr(snapshot, "klines", None) or {}
+        if isinstance(klines, dict):
+            raw_bars = klines.get(symbol)
+    if not raw_bars:
+        return []
+
+    out: List[tuple[float, float, float, float, float, Optional[datetime]]] = []
+    for bar in raw_bars:
+        try:
+            if isinstance(bar, dict):
+                o = float(bar.get("open", bar.get("o", 0)) or 0)
+                h = float(bar.get("high", bar.get("h", 0)) or 0)
+                l = float(bar.get("low", bar.get("l", 0)) or 0)
+                c = float(bar.get("close", bar.get("c", 0)) or 0)
+                v = float(bar.get("volume", bar.get("vol", bar.get("v", 0))) or 0)
+                ts = bar.get("timestamp") or bar.get("ts") or bar.get("time")
+            else:
+                o = float(getattr(bar, "open", 0) or 0)
+                h = float(getattr(bar, "high", 0) or 0)
+                l = float(getattr(bar, "low", 0) or 0)
+                c = float(getattr(bar, "close", 0) or 0)
+                v = float(getattr(bar, "volume", 0) or 0)
+                ts = getattr(bar, "timestamp", None)
+            if o <= 0 or h <= 0 or l <= 0 or c <= 0:
+                continue
+            open_dt = _parse_ts_utc(ts)
+            close_dt: Optional[datetime] = None
+            if open_dt is not None:
+                close_dt = open_dt + timedelta(seconds=tf_sec)
+                if close_dt > now_utc + timedelta(seconds=2):
+                    continue
+            out.append((o, h, l, c, max(0.0, v), close_dt))
+        except (TypeError, ValueError, OSError):
+            continue
+    return out
+
+
 def _check_closed_candle_break(
     symbol: str,
     direction: Literal["above", "below"],
@@ -973,6 +1025,25 @@ class PlaybookWatcher:
                         direct_resting_entries.append(plan.model_copy(deep=True))
                         active_watching_count += 1
                         continue
+                    elif plan.trigger_type == "zone_rejection":
+                        rej_ok, rej_reason = self._evaluate_zone_rejection_entry(plan, snapshot, now_utc)
+                        if rej_ok:
+                            trig_copy = plan.model_copy(deep=True)
+                            trig_copy.status_reason = rej_reason
+                            direct_market_entries.append(trig_copy)
+                            active_watching_count += 1
+                            continue
+                    elif plan.trigger_type in {"breakout_above", "breakdown_below"}:
+                        brk_ok, brk_reason = self._evaluate_breakout_close_entry(
+                            plan, snapshot, now_utc, cur_px, bar_low, bar_high
+                        )
+                        if brk_ok:
+                            trig_copy = plan.model_copy(deep=True)
+                            if brk_reason:
+                                trig_copy.status_reason = brk_reason
+                            direct_market_entries.append(trig_copy)
+                            active_watching_count += 1
+                            continue
                     elif self._is_entry_triggered(plan, cur_px, bar_low, bar_high):
                         direct_market_entries.append(plan.model_copy(deep=True))
                         active_watching_count += 1
@@ -1085,8 +1156,11 @@ class PlaybookWatcher:
                     if len(s_events) > 2:
                         titles_preview += f" 等{len(s_events)}项"
 
-                    # 数据公布后 N 分钟（90 分钟窗口内）：若当前战术计划是在公布前制定的，自动触发一次数据后战术重估
-                    if post_replan_min <= (-delta_min) <= 90.0:
+                    # 数据公布后 N 分钟（90 分钟窗口内）：若当前战术计划是在公布前制定的，自动触发一次数据后战术重估（极简狙击在仓保护期静默）
+                    if (
+                        post_replan_min <= (-delta_min) <= 90.0
+                        and not (sniper_mode and all_protected_in_position)
+                    ):
                         if s_key not in updated.macro_post_replanned_slots:
                             plan_predates_release = (
                                 tact_updated_at is None or tact_updated_at.timestamp() < (ev_ts + 300)
@@ -1182,7 +1256,11 @@ class PlaybookWatcher:
         if strategic_review_days is not None and strategic_review_days >= 1 and strat_updated_at is not None:
             configured_strat_due = strat_updated_at + timedelta(days=int(strategic_review_days))
             next_strat = configured_strat_due if next_strat is None else min(next_strat, configured_strat_due)
-        if next_strat is not None and now_utc >= next_strat:
+        if (
+            next_strat is not None
+            and now_utc >= next_strat
+            and not (sniper_mode and all_protected_in_position)
+        ):
             replan_scope = "strategic"
             replan_reasons.append("到达长期战略周期复核节点（周/日线重估）")
 
@@ -1319,7 +1397,7 @@ class PlaybookWatcher:
             and not closed_plans
             and pb_as_of is not None
             and 0 <= (now_utc - pb_as_of).total_seconds() < inv_debounce_min * 60
-            and all(("触发失效价" in r or "所有行动计划已失效或过期" in r) for r in replan_reasons)
+            and all(("触发失效价" in r or "未成交作废价" in r or "所有行动计划已失效或过期" in r) for r in replan_reasons)
         ):
             replan_reasons = []
 
@@ -1428,8 +1506,148 @@ class PlaybookWatcher:
             return hi >= plan.entry_zone_low and cur_px >= plan.entry_zone_low
         if plan.trigger_type == "breakdown_below":
             return lo <= plan.entry_zone_high and cur_px <= plan.entry_zone_high
-        # pullback_zone：价格落入 [entry_zone_low, entry_zone_high] 区间（或 Bar 穿过该区间）
+        # pullback_zone / zone_rejection：价格落入 [entry_zone_low, entry_zone_high] 区间（或 Bar 穿过该区间）
         return lo <= plan.entry_zone_high and hi >= plan.entry_zone_low
+
+    @staticmethod
+    def _evaluate_zone_rejection_entry(
+        plan: ActionPlanItem,
+        snapshot: Any,
+        now_utc: datetime,
+    ) -> tuple[bool, str]:
+        """0-Token 1H 右侧受阻/企稳确认触发器：要求价格刺入结构带并收出滞涨长影或吞没反包形态后再开仓。"""
+        bars = _extract_closed_ohlcv_bars(plan.symbol, "1h", snapshot, now_utc)
+        if not bars:
+            return False, ""
+        o, h, l, c, v, close_dt = bars[-1]
+        prev_bar = bars[-2] if len(bars) >= 2 else None
+
+        # 新鲜度防护：严禁对计划制定前已收盘的历史 K 线重复触发
+        created_dt = _aware(plan.created_at)
+        if close_dt is not None and created_dt is not None and close_dt <= created_dt + timedelta(seconds=1):
+            return False, ""
+
+        # 剩余空间与止损安全校验：已击穿止损或已一步走穿 TP1 时绝不盲目追单
+        if plan.direction == "short":
+            if c >= plan.stop_loss_price:
+                return False, ""
+            if plan.tp1_price is not None and c <= plan.tp1_price:
+                return False, ""
+        else:
+            if c <= plan.stop_loss_price:
+                return False, ""
+            if plan.tp1_price is not None and c >= plan.tp1_price:
+                return False, ""
+
+        # 结构带刺入校验（留 0.2% 容差，消除差 $0.20 踏空的悬崖效应）
+        zone_lo = float(plan.entry_zone_low) * 0.998
+        zone_hi = float(plan.entry_zone_high) * 1.002
+        touched_now = (h >= zone_lo and l <= zone_hi)
+        touched_prev = bool(prev_bar is not None and prev_bar[1] >= zone_lo and prev_bar[2] <= zone_hi)
+        if not (touched_now or touched_prev):
+            return False, ""
+
+        total = h - l
+        if total <= 1e-12:
+            return False, ""
+
+        vol_window = [b[4] for b in bars[-21:-1] if b[4] > 0]
+        vol_ma20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
+        vol_ratio = (v / vol_ma20) if (vol_ma20 > 1e-12 and v > 0) else 1.0
+        high_vol = vol_ratio >= 1.3
+
+        body = abs(c - o)
+        upper_wick = h - max(o, c)
+        lower_wick = min(o, c) - l
+        body_ratio = body / total
+        upper_ratio = upper_wick / total
+        lower_ratio = lower_wick / total
+
+        wick_thresh = 0.35 if high_vol else 0.45
+        wick_to_body_min = 1.0 if high_vol else 1.2
+        body_min = 0.28 if high_vol else 0.35
+
+        pattern_tag = ""
+        if plan.direction == "short":
+            if touched_now and upper_ratio >= wick_thresh and upper_wick >= body * wick_to_body_min and c <= zone_hi:
+                pattern_tag = "放量长上影滞涨" if high_vol else "长上影滞涨"
+            elif (
+                (touched_now or touched_prev)
+                and c < o
+                and body_ratio >= body_min
+                and c <= float(plan.entry_zone_high)
+                and (prev_bar is None or c < prev_bar[3])
+            ):
+                pattern_tag = "放量阴线受阻反包" if high_vol else "阴线受阻反包"
+        else:
+            if touched_now and lower_ratio >= wick_thresh and lower_wick >= body * wick_to_body_min and c >= zone_lo:
+                pattern_tag = "放量长下影企稳" if high_vol else "长下影企稳"
+            elif (
+                (touched_now or touched_prev)
+                and c > o
+                and body_ratio >= body_min
+                and c >= float(plan.entry_zone_low)
+                and (prev_bar is None or c > prev_bar[3])
+            ):
+                pattern_tag = "放量阳线企稳反包" if high_vol else "阳线企稳反包"
+
+        if not pattern_tag:
+            return False, ""
+        return True, f"1H 右侧确认（{pattern_tag}, close={c:.2f}, vol={vol_ratio:.2f}x）"
+
+    @classmethod
+    def _evaluate_breakout_close_entry(
+        cls,
+        plan: ActionPlanItem,
+        snapshot: Any,
+        now_utc: datetime,
+        cur_px: float,
+        bar_low: Optional[float],
+        bar_high: Optional[float],
+    ) -> tuple[bool, str]:
+        """0-Token 1H 实体收盘突破确认触发器：拒绝长影假突破插针；无历史 K 线时回退兼容基础触价逻辑。"""
+        bars = _extract_closed_ohlcv_bars(plan.symbol, "1h", snapshot, now_utc)
+        if not bars:
+            return cls._is_entry_triggered(plan, cur_px, bar_low, bar_high), ""
+
+        o, h, l, c, v, close_dt = bars[-1]
+        created_dt = _aware(plan.created_at)
+        if close_dt is not None and created_dt is not None and close_dt <= created_dt + timedelta(seconds=1):
+            return False, ""
+
+        total = h - l
+        if total <= 1e-12:
+            return False, ""
+        upper_ratio = (h - max(o, c)) / total
+        lower_ratio = (min(o, c) - l) / total
+
+        vol_window = [b[4] for b in bars[-21:-1] if b[4] > 0]
+        vol_ma20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
+        vol_ratio = (v / vol_ma20) if (vol_ma20 > 1e-12 and v > 0) else 1.0
+
+        if plan.trigger_type == "breakout_above":
+            if (
+                c >= float(plan.entry_zone_low)
+                and c > o
+                and upper_ratio < 0.40
+                and c > plan.stop_loss_price
+                and (plan.tp1_price is None or c < plan.tp1_price)
+            ):
+                return True, f"1H 实体收盘上破确认（close={c:.2f}, vol={vol_ratio:.2f}x）"
+            return False, ""
+
+        if plan.trigger_type == "breakdown_below":
+            if (
+                c <= float(plan.entry_zone_high)
+                and c < o
+                and lower_ratio < 0.40
+                and c < plan.stop_loss_price
+                and (plan.tp1_price is None or c > plan.tp1_price)
+            ):
+                return True, f"1H 实体收盘下破确认（close={c:.2f}, vol={vol_ratio:.2f}x）"
+            return False, ""
+
+        return False, ""
 
     def _evaluate_wakeup_triggers(
         self,

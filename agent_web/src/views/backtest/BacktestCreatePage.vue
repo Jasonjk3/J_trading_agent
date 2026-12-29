@@ -343,9 +343,10 @@ function getExchangeText(exchange?: ExchangeCode) {
 
 function getTradingStyleText(style?: TradingStyle) {
   const map: Record<TradingStyle, string> = {
-    conservative: '保守型',
-    balanced: '平衡型',
-    aggressive: '激进型'
+    conservative: '保守（≤1x 实际杠杆）',
+    balanced: '平衡（0~5x 实际杠杆）',
+    aggressive: '激进（5~10x 实际杠杆）',
+    ultra_aggressive: '超激进（≥20x 实际杠杆）',
   }
   return style ? map[style] : '-'
 }

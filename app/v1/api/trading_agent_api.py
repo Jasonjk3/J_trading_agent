@@ -1991,9 +1991,10 @@ def _get_style_explanation(style) -> str:
     """获取交易风格说明"""
     from models.inner_models.trading_agent_model import TradingStyle
     explanations = {
-        TradingStyle.AGGRESSIVE: "激进模式：最大持仓50%，单日最多100笔交易，默认5倍杠杆，追求高收益高风险",
-        TradingStyle.BALANCED: "均衡模式：最大持仓30%，单日最多50笔交易，默认2倍杠杆，平衡风险收益",
-        TradingStyle.CONSERVATIVE: "稳定模式：最大持仓20%，单日最多20笔交易，无杠杆，追求稳健收益"
+        TradingStyle.CONSERVATIVE: "保守风格：0 附加实际杠杆（≤1x 现货等价，名义价值不超过本金），追求稳健低波动",
+        TradingStyle.BALANCED: "平衡风格：0~5x 实际杠杆，按大周期顺逆与资金姿态动态调仓，兼顾收益与安全垫",
+        TradingStyle.AGGRESSIVE: "激进风格：5~10x 实际杠杆，主趋势波段放大仓位弹性，追求高收益成长",
+        TradingStyle.ULTRA_AGGRESSIVE: "超激进风格：≥20x 实际杠杆（上限不超过最大杠杆配置），极高弹性且强制开启防爆仓止损护栏",
     }
     return explanations.get(style, "")
 
