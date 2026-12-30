@@ -1273,6 +1273,52 @@ class LiveTradingExecutor:
                 base_qty = clamped / ref_price
 
         approved_leverage = max(Decimal("1"), min(leverage, policy.max_leverage))
+        # 若本次入场前实际调整了杠杆，且账户存在在途挂单，降杠杆会瞬间放大旧挂单冻结保证金；
+        # 此时立刻刷新真实可用余额并按安全余量自动缩量（或明确拒绝），避免盲撞 OKX [51008]。
+        if is_entry and hasattr(self.adapter, "ensure_leverage"):
+            leverage_changed = bool(
+                await self.adapter.ensure_leverage(
+                    symbol=symbol,
+                    leverage=approved_leverage,
+                    margin_mode=self.margin_mode,
+                    position_side=position_side,
+                )
+            )
+            if (
+                leverage_changed
+                and account_snapshot.pending_orders
+                and hasattr(self.adapter, "get_account_balance_summary")
+            ):
+                try:
+                    fresh_equity, fresh_avail, _ = await self.adapter.get_account_balance_summary()
+                except Exception as bal_exc:
+                    logger.warning(
+                        f"[LiveTradingExecutor] {symbol} 杠杆变更后刷新可用余额失败，继续按原数量提交: {bal_exc}"
+                    )
+                else:
+                    old_avail = account_snapshot.available_balance
+                    account_snapshot.available_balance = fresh_avail
+                    if fresh_equity > 0:
+                        account_snapshot.equity = fresh_equity
+                    required_margin = (base_qty * ref_price) / approved_leverage
+                    safe_avail_margin = max(Decimal("0"), fresh_avail) * Decimal("0.95")
+                    if required_margin > safe_avail_margin:
+                        affordable_notional = safe_avail_margin * approved_leverage
+                        if affordable_notional < min_notional:
+                            raise ValueError(
+                                f"调整杠杆至 {format_decimal(approved_leverage)}x 后可用余额由 "
+                                f"{format_decimal(old_avail)} 降至 {format_decimal(fresh_avail)} USDT"
+                                f"（可能被账户内其他未撤挂单占用保证金），低于最小下单额 "
+                                f"{format_decimal(min_notional)} USDT"
+                            )
+                        old_qty = base_qty
+                        base_qty = affordable_notional / ref_price
+                        logger.warning(
+                            f"[LiveTradingExecutor] {symbol} 调整杠杆至 {format_decimal(approved_leverage)}x 后"
+                            f"可用余额由 {format_decimal(old_avail)} 降至 {format_decimal(fresh_avail)} USDT，"
+                            f"自动缩量以避免 [51008]: {format_decimal(old_qty)} -> {format_decimal(base_qty)}"
+                        )
+
         sl_dec = _dec(stop_loss_price, "0") if (is_entry and is_limit_order and stop_loss_price) else None
         tp_dec = _dec(take_profit_price, "0") if (is_entry and is_limit_order and take_profit_price) else None
         place_kwargs: Dict[str, Any] = {
@@ -2111,6 +2157,145 @@ class LiveTradingExecutor:
         logger.debug(
             f"[LiveTradingExecutor] 收益记录: unrealized={total_upl} ({upl_rate}%), equity={current_equity}"
         )
+
+    async def cancel_agent_entry_pending_orders(
+        self,
+        session: Optional[AsyncSession] = None,
+        *,
+        symbols: Optional[List[str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """仅撤销本 Agent 托管的在途普通入场挂单。
+
+        严格排除：
+        - 止盈止损策略委托（algo orders）
+        - 只减仓挂单（reduce_only）
+        - 用户手动挂单或其他 Agent 的挂单
+        """
+        import copy
+
+        await self.load_runtime_state(session)
+        raw_symbols = symbols if symbols is not None else ((self.agent.strategy_config or {}).get("symbols") or [])
+        canonical_symbols = [to_canonical_symbol(str(s)) for s in raw_symbols if s]
+
+        norm_orders = await self.adapter.get_pending_orders(canonical_symbols or None)
+        hydrated = await self._hydrate_missing_orders_meta(
+            session=session,
+            norm_orders=norm_orders,
+            cache_into_runtime=False,
+        )
+
+        latest_playbook_row = None
+        playbook_order_ids: set[str] = set()
+        if session is not None:
+            try:
+                from sqlalchemy import desc
+                from models.inner_models.trader_playbook_model import TraderPlaybookModel
+
+                pb_res = await session.execute(
+                    select(TraderPlaybookModel)
+                    .where(TraderPlaybookModel.agent_id == self.agent.id)
+                    .order_by(desc(TraderPlaybookModel.version), desc(TraderPlaybookModel.created_at))
+                    .limit(1)
+                )
+                latest_playbook_row = pb_res.scalar_one_or_none()
+                if latest_playbook_row is not None and isinstance(latest_playbook_row.playbook_json, dict):
+                    for plan in latest_playbook_row.playbook_json.get("action_plans") or []:
+                        if isinstance(plan, dict) and plan.get("resting_order_id"):
+                            playbook_order_ids.add(str(plan["resting_order_id"]))
+            except Exception as pb_exc:
+                logger.warning(f"[LiveTradingExecutor] 查询 Agent {self.agent.id} 最新 Playbook 挂单失败: {pb_exc}")
+
+        known_cl_ord_ids = {
+            str(m.get("cl_ord_id"))
+            for m in self._orders_meta.values()
+            if isinstance(m, dict) and m.get("cl_ord_id")
+        }
+
+        cancelled_items: List[Dict[str, Any]] = []
+        cancelled_ids: set[str] = set()
+        cancel_errors: List[str] = []
+        active_order_ids = {str(o.order_id) for o in norm_orders if o.order_id}
+
+        for order in norm_orders:
+            oid = str(order.order_id or "")
+            if not oid or getattr(order, "reduce_only", False):
+                continue
+            is_owned = bool(
+                oid in self._orders_meta
+                or (order.cl_ord_id and str(order.cl_ord_id) in known_cl_ord_ids)
+                or oid in hydrated
+                or oid in playbook_order_ids
+            )
+            if not is_owned:
+                continue
+            try:
+                cancel_res = await self.adapter.cancel_order(order.symbol, oid)
+                self._orders_meta.pop(oid, None)
+                cancelled_ids.add(oid)
+                item = {
+                    "order_id": oid,
+                    "orderId": oid,
+                    "symbol": order.symbol,
+                    "raw": cancel_res,
+                }
+                cancelled_items.append(item)
+                if session is not None:
+                    await create_agent_operation(
+                        session=session,
+                        agent_id=self.agent.id,
+                        operation_type=OperationType.CANCEL_ORDER,
+                        symbol=order.symbol,
+                        reason="Agent 停止，自动撤销本 Agent 在途入场挂单",
+                        result=OperationResult.SUCCESS,
+                        order_id=oid,
+                    )
+                    await self._record_execution_event(
+                        session,
+                        event_type="cancelled",
+                        exchange_order_id=oid,
+                        payload={
+                            "agent_id": self.agent.id,
+                            "reason": "agent_stopped_cleanup",
+                            "symbol": order.symbol,
+                            "result": cancel_res,
+                        },
+                    )
+            except Exception as cancel_exc:
+                err_msg = f"撤销挂单 {oid}({order.symbol}) 失败: {cancel_exc}"
+                logger.warning(f"[LiveTradingExecutor] {err_msg}")
+                cancel_errors.append(err_msg)
+
+        for oid in list(self._orders_meta.keys()):
+            if str(oid) not in active_order_ids or str(oid) in cancelled_ids:
+                self._orders_meta.pop(oid, None)
+        await self.save_runtime_state(session)
+
+        if (
+            latest_playbook_row is not None
+            and cancelled_ids
+            and isinstance(latest_playbook_row.playbook_json, dict)
+        ):
+            pb_payload = copy.deepcopy(latest_playbook_row.playbook_json)
+            pb_changed = False
+            for plan in pb_payload.get("action_plans") or []:
+                if not isinstance(plan, dict):
+                    continue
+                resting_oid = str(plan.get("resting_order_id") or "")
+                if resting_oid and resting_oid in cancelled_ids:
+                    if plan.get("status") == "order_resting":
+                        plan["status"] = "watching"
+                    plan["resting_order_id"] = None
+                    plan["resting_order_price"] = None
+                    plan["resting_order_quantity"] = None
+                    plan["resting_order_placed_at"] = None
+                    plan["status_reason"] = "Agent 停止，已自动撤销在途预挂单"
+                    pb_changed = True
+            if pb_changed and session is not None:
+                latest_playbook_row.playbook_json = pb_payload
+                latest_playbook_row.updated_at = _utc_now().replace(tzinfo=None)
+                await session.flush()
+
+        return cancelled_items, cancel_errors
 
     async def cancel_all_pending_orders(self, symbol: str) -> List[Dict[str, Any]]:
         """撤销指定交易对的所有未成交普通挂单与策略委托"""

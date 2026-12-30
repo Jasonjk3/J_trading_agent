@@ -16,6 +16,29 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
 # OKX instCategory：1=加密货币 3=股票 4=大宗商品
 OKX_STOCK_INST_CATEGORY = "3"
+OKX_COMMODITY_INST_CATEGORY = "4"
+
+# 前端 / 策略常用的大宗商品永续（无同名现货，仅 USDT 永续；注意 XAUT/PAXG 是现货代币，不列入此类）。
+POPULAR_COMMODITY_PERPS: List[Dict[str, str]] = [
+    {"base": "XAU", "name": "黄金", "category": "commodity"},
+    {"base": "XAG", "name": "白银", "category": "commodity"},
+    {"base": "CL", "name": "WTI原油", "category": "commodity"},
+    {"base": "BZ", "name": "布伦特原油", "category": "commodity"},
+    {"base": "NG", "name": "天然气", "category": "commodity"},
+    {"base": "XPT", "name": "铂金", "category": "commodity"},
+    {"base": "XPD", "name": "钯金", "category": "commodity"},
+    {"base": "XCU", "name": "铜", "category": "commodity"},
+]
+
+_SNAPSHOT_COMMODITY_BASES: FrozenSet[str] = frozenset(
+    {"XAU", "XAG", "CL", "BZ", "NG", "XPT", "XPD", "XCU"}
+)
+_commodity_bases: Set[str] = set(_SNAPSHOT_COMMODITY_BASES) | {
+    item["base"] for item in POPULAR_COMMODITY_PERPS
+}
+_POPULAR_COMMODITY_BY_BASE: Dict[str, Dict[str, str]] = {
+    item["base"]: item for item in POPULAR_COMMODITY_PERPS
+}
 
 # 前端 / 策略常用的热门美股永续（含 ETF 与指数），按类别分组。
 POPULAR_US_STOCK_PERPS: List[Dict[str, str]] = [
@@ -139,3 +162,68 @@ def register_stock_perp_bases(bases: Iterable[str]) -> int:
 
 def all_stock_perp_bases() -> List[str]:
     return sorted(_stock_bases)
+
+
+def is_commodity_perp_base(base: Optional[str]) -> bool:
+    """判断 base（如 ``XAU``）是否为 OKX 大宗商品 USDT 永续标的。"""
+    return bool(base) and str(base).strip().upper() in _commodity_bases
+
+
+def commodity_perp_inst_id(base: str) -> str:
+    """``XAU`` -> ``XAU-USDT-SWAP``。"""
+    return f"{str(base).strip().upper()}-USDT-SWAP"
+
+
+def extract_commodity_perp_base(symbol: Optional[str]) -> Optional[str]:
+    """
+    若 symbol 指向大宗商品 USDT 永续，返回其 base，否则返回 None。
+
+    支持 ``XAU`` / ``XAUUSDT`` / ``XAU-USDT`` / ``XAU-USDT-SWAP`` / ``xau/usdt``。
+    非 USDT 计价（如 ``XAU-USDC``）一律不识别，避免误路由；
+    ``XAUT`` / ``PAXG`` 等现货代币不在注册表内，保持走现货路由。
+    """
+    if not symbol or not isinstance(symbol, str):
+        return None
+    raw = symbol.strip().upper().replace("/", "-").replace("_", "-")
+    if not raw:
+        return None
+    if raw.endswith("-SWAP"):
+        raw = raw[:-5]
+    if "-" in raw:
+        parts = [p for p in raw.split("-") if p]
+        if len(parts) == 2 and parts[1] == "USDT" and is_commodity_perp_base(parts[0]):
+            return parts[0]
+        return None
+    if raw.endswith("USDT") and len(raw) > 4 and is_commodity_perp_base(raw[:-4]):
+        return raw[:-4]
+    if is_commodity_perp_base(raw):
+        return raw
+    return None
+
+
+def is_commodity_perp_symbol(symbol: Optional[str]) -> bool:
+    return extract_commodity_perp_base(symbol) is not None
+
+
+def get_commodity_perp_meta(base: str) -> Dict[str, str]:
+    """返回大宗商品展示用元数据（热门列表外的标的给出通用描述）。"""
+    key = str(base).strip().upper()
+    meta = _POPULAR_COMMODITY_BY_BASE.get(key)
+    if meta:
+        return dict(meta)
+    return {"base": key, "name": key, "category": "commodity"}
+
+
+def register_commodity_perp_bases(bases: Iterable[str]) -> int:
+    """用交易所实时 instruments（instCategory=4）增量登记新上线大宗商品永续，返回新增数量。"""
+    added = 0
+    for b in bases or []:
+        key = str(b or "").strip().upper()
+        if key and key not in _commodity_bases:
+            _commodity_bases.add(key)
+            added += 1
+    return added
+
+
+def all_commodity_perp_bases() -> List[str]:
+    return sorted(_commodity_bases)

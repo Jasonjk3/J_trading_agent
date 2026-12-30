@@ -5876,11 +5876,11 @@ def test_v8_2_four_tier_trading_style_effective_leverage_and_liq_guard():
     assert d_bal["leverage"] == 6.0
     assert eff_bal == pytest.approx(5.0, abs=0.05)
 
-    # 平衡 A级遇到 2.5% 宽止损 (1640.0) -> 自动在 0~5x 区间内柔降至 2.4x，不篡改结构止损且单笔亏损 <= 6.1%
+    # 平衡 A级遇到 2.5% 宽止损 (1640.0) -> 自动在 0~5x 区间内柔降至 2.0x，不篡改结构止损且单笔亏损 <= 5.1%
     p_bal_wide, _, eff_bal_wide = _run_case("balanced", 10.0, "with_macro", raw_sl=1640.0)
     assert p_bal_wide.stop_loss_price == pytest.approx(1640.0, abs=1e-4)
-    assert eff_bal_wide == pytest.approx(2.4, abs=0.05)
-    assert eff_bal_wide * ((p_bal_wide.stop_loss_price - 1600.0) / 1600.0) * 100.0 <= 6.1
+    assert eff_bal_wide == pytest.approx(2.0, abs=0.05)
+    assert eff_bal_wide * ((p_bal_wide.stop_loss_price - 1600.0) / 1600.0) * 100.0 <= 5.1
 
     # 激进 A级 (maxLev=15, 窄止损 1.0%) -> 实际杠杆 = 10.0x，逐仓自动设 12x（亏损 10.0% <= 10% 封顶）
     p_agg, d_agg, eff_agg = _run_case("aggressive", 15.0, "with_macro", raw_sl=1616.0)
@@ -6485,8 +6485,8 @@ def test_v8_2_lightweight_model_momentum_structure_and_anti_anchoring_bias_reset
         assert "bullish_reclaim" in sys_prompt
         assert "反死多 / 死空锚定" in sys_prompt
         assert "顺 1D 空头逢 4H 阻力主空" not in sys_prompt
-        assert '"max_single_trade_risk_pct": 6.0' in sys_prompt
-        assert '"risk_pct_equity": 6.0' in sys_prompt
+        assert '"max_single_trade_risk_pct": 5.0' in sys_prompt
+        assert '"risk_pct_equity": 5.0' in sys_prompt
 
         assert "goal_roadmap" not in user_payload["capital_snapshot"]
         assert "recommended_max_single_trade_risk_pct" not in user_payload["capital_snapshot"]
@@ -6559,8 +6559,8 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
         requested_leverage=4.0,
         target_effective_leverage=3.5,
         stop_loss_price=1499.0,
-        tp1_price=1445.0,
-        tp2_price=1412.0,
+        tp1_price=1432.0,
+        tp2_price=1380.0,
         invalidation_price=1499.0,
         created_at=t0,
     )
@@ -6573,11 +6573,11 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
     ok_blow, _ = watcher._evaluate_zone_rejection_entry(short_plan, bull_blowthrough_snap, t0 + timedelta(hours=1))
     assert ok_blow is False
 
-    # 2b) zone_rejection 做空：12/14 23:00 经典射击之星（H=1474.80 刺入 1468-1482 收长上影 1458.95）-> 立即右侧确认触发！
+    # 2b) zone_rejection 做空：经典射击之星（刺入 1468-1482 收长上影 1465.0，实际 RR1=0.97R / RR2=2.50R）-> 立即右侧确认触发！
     shooting_star_snap = SimpleNamespace(
         timestamp=t0 + timedelta(hours=1),
-        prices={"ETHUSDT": Decimal("1458.95")},
-        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1453.92, 1474.80, 1453.17, 1458.95, 1100.0)]}},
+        prices={"ETHUSDT": Decimal("1465.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1464.0, 1481.5, 1462.5, 1465.0, 1200.0)]}},
         klines={},
     )
     ok_star, reason_star = watcher._evaluate_zone_rejection_entry(short_plan, shooting_star_snap, t0 + timedelta(hours=1))
@@ -6586,8 +6586,8 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
     # 2c) 新鲜度防重触发：若该射击之星在 plan.created_at 之前就已收盘（close_dt == created_at），绝不触发！
     stale_star_snap = SimpleNamespace(
         timestamp=t0,
-        prices={"ETHUSDT": Decimal("1458.95")},
-        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0 - timedelta(hours=1), 1453.92, 1474.80, 1453.17, 1458.95, 1100.0)]}},
+        prices={"ETHUSDT": Decimal("1465.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0 - timedelta(hours=1), 1464.0, 1481.5, 1462.5, 1465.0, 1200.0)]}},
         klines={},
     )
     ok_stale, _ = watcher._evaluate_zone_rejection_entry(short_plan, stale_star_snap, t0)
@@ -6617,8 +6617,8 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
         requested_leverage=4.0,
         target_effective_leverage=3.5,
         stop_loss_price=1418.0,
-        tp1_price=1494.0,
-        tp2_price=1541.0,
+        tp1_price=1505.0,
+        tp2_price=1560.0,
         invalidation_price=1418.0,
         created_at=t0,
     )
@@ -6654,8 +6654,8 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
         requested_leverage=4.0,
         target_effective_leverage=3.5,
         stop_loss_price=1425.0,
-        tp1_price=1510.0,
-        tp2_price=1560.0,
+        tp1_price=1545.0,
+        tp2_price=1620.0,
         invalidation_price=1425.0,
         created_at=t0,
     )
@@ -6670,11 +6670,11 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
 
     clean_brk_snap = SimpleNamespace(
         timestamp=t0 + timedelta(hours=1),
-        prices={"ETHUSDT": Decimal("1492.0")},
-        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1458.0, 1495.0, 1456.0, 1492.0, 2000.0)]}},
+        prices={"ETHUSDT": Decimal("1482.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1458.0, 1485.0, 1456.0, 1482.0, 2000.0)]}},
         klines={},
     )
-    ok_brk, reason_brk = watcher._evaluate_breakout_close_entry(brk_plan, clean_brk_snap, t0 + timedelta(hours=1), 1492.0, 1456.0, 1495.0)
+    ok_brk, reason_brk = watcher._evaluate_breakout_close_entry(brk_plan, clean_brk_snap, t0 + timedelta(hours=1), 1482.0, 1456.0, 1485.0)
     assert ok_brk is True and "1H 实体收盘上破确认" in reason_brk
 
     # 5) Coordinator 市价右侧成交动态封顶校验：即使成交价 1458.95 距止损 1499.0 宽达 2.75%（原计划 mid=1475 仅 1.63%），
@@ -6714,8 +6714,8 @@ def test_v8_3_zone_rejection_breakout_close_and_style_loss_cap_on_market_fill():
         override_order_type="market",
     )
     assert dec is not None
-    actual_loss_at_sl = float(dec["quantity"]) * (short_plan.stop_loss_price - 1458.95)
-    assert actual_loss_at_sl <= 600.5, f"balanced market fill SL loss {actual_loss_at_sl:.2f}U must be <= 600U (6%)"
+    actual_loss_at_sl = float(dec["quantity"]) * (short_plan.stop_loss_price - 1465.0)
+    assert actual_loss_at_sl <= 500.5, f"balanced market fill SL loss {actual_loss_at_sl:.2f}U must be <= 500U (5%)"
 
     # 6) V8.3.1 回归护栏：
     # 6a) 防飞离结构带追高 / 剩余 TP1 空间不足倒挂（复现 56e9cf14 第 9 笔 v22: zone=[1500,1522], TP1=1562, c=1561.85）
@@ -7143,6 +7143,824 @@ def test_v8_4_goal_achieved_fee_buffer_and_same_bar_dedup():
         assert any(e.get("type") == "goal_achieved_lockout_activated" for e in out_clear.events)
 
     asyncio.run(exercise())
+
+
+def test_v8_5_real_rr_gate_impulse_filter_and_scaled_style_loss_cap():
+    """验证 V8.5 手术1+2：真实盈亏比/追单门禁、统一振幅量能质检、弱量反向长影过滤、及动态缩放风格亏损上限。"""
+    from trader.playbook.cio_agent import PlaybookCIOAgent
+    from trader.playbook.coordinator import PlaybookCoordinator
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+    from trader.playbook.sniper_sizing import resolve_effective_style_loss_cap_pct
+    from trader.playbook.watcher import PlaybookWatcher
+
+    t0 = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
+
+    def _bar(ts: datetime, o: float, h: float, l: float, c: float, v: float = 1000.0) -> dict:
+        return {"timestamp": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+    watcher = PlaybookWatcher()
+    base_hist = [_bar(t0 - timedelta(hours=25 - i), 1480.0, 1485.0, 1475.0, 1480.0, 1000.0) for i in range(24)]
+
+    # 1) 追单导致偏离区外 > max_chase_dist / 真实 RR1 < 0.70 / RR2 < 1.65 -> 全部拒绝（复现 RT13 / RT15）
+    rt13_long = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="RT13 回踩多",
+        direction="long",
+        trigger_type="zone_rejection",
+        entry_zone_low=1515.0,
+        entry_zone_high=1533.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1497.5,
+        tp1_price=1572.0,
+        tp2_price=1650.0,
+        invalidation_price=1497.5,
+        created_at=t0,
+    )
+    rt13_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=2),
+        prices={"ETHUSDT": Decimal("1548.2")},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": base_hist
+                + [
+                    _bar(t0, 1525.0, 1545.0, 1522.0, 1543.7, 1300.0),
+                    _bar(t0 + timedelta(hours=1), 1543.7, 1553.8, 1543.3, 1548.2, 1300.0),
+                ]
+            }
+        },
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(rt13_long, rt13_snap, t0 + timedelta(hours=2))[0] is False
+
+    # 区内但实际 RR1 < 0.70（例如 c=1455, SL=1511, TP1=1425 -> actRR1=0.54R）-> 拒绝
+    low_rr1_short = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="低RR1反抽空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1454.0,
+        entry_zone_high=1470.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1511.0,
+        tp1_price=1425.0,
+        tp2_price=1360.0,
+        invalidation_price=1511.0,
+        created_at=t0,
+    )
+    low_rr1_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1455.3")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1461.0, 1472.0, 1451.0, 1455.3, 1680.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(low_rr1_short, low_rr1_snap, t0 + timedelta(hours=1))[0] is False
+
+    # 2) 反包缩量（vol=0.45x，复现 RT02 / RT04）、小振幅（range=0.77%，复现 RT09）、弱量收阳上影（vol=0.85x, uw=53%，复现 RT01）-> 全部拒绝
+    valid_short = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="标准阻力空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1490.0,
+        entry_zone_high=1510.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1530.0,
+        tp1_price=1455.0,
+        tp2_price=1400.0,
+        invalidation_price=1530.0,
+        created_at=t0,
+    )
+    # 2a) 缩量阴线反包 (vol=0.45x)
+    low_vol_engulf = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1494.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1510.0, 1512.0, 1492.0, 1494.0, 450.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(valid_short, low_vol_engulf, t0 + timedelta(hours=1))[0] is False
+
+    # 2b) 小振幅放量反包 (range=6.0 < 0.75 * ATR(10.0) = 7.5)
+    small_rng_engulf = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1496.5")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1501.0, 1502.0, 1496.0, 1496.5, 1400.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(valid_short, small_rng_engulf, t0 + timedelta(hours=1))[0] is False
+
+    # 2c) 弱量反向长上影 (vol=0.85x, c>o, upper_ratio=8.5/16=53% < 55%)
+    weak_opp_wick = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1496.5")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1492.0, 1505.0, 1489.0, 1496.5, 850.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(valid_short, weak_opp_wick, t0 + timedelta(hours=1))[0] is False
+
+    # 3) 优质放量真拒绝（vol=2.17x, range=1.89%, 区内成交, actRR1=1.01R, actRR2=2.50R）-> 正常放行（复现 RT10）
+    rt10_good_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1492.5")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1481.0, 1508.4, 1480.2, 1492.5, 2170.0)]}},
+        klines={},
+    )
+    ok_rt10, tag_rt10 = watcher._evaluate_zone_rejection_entry(valid_short, rt10_good_snap, t0 + timedelta(hours=1))
+    assert ok_rt10 is True and "放量长上影滞涨" in tag_rt10
+
+    # 4) 动态缩放单笔最大亏损上限校验
+    assert resolve_effective_style_loss_cap_pct("balanced", 1.0) == 5.0
+    assert resolve_effective_style_loss_cap_pct("balanced", 0.75) == 3.75
+    assert resolve_effective_style_loss_cap_pct("balanced", 0.5) == 2.5
+    assert resolve_effective_style_loss_cap_pct("balanced", 0.375) == 1.88
+    assert resolve_effective_style_loss_cap_pct("balanced", 0.25) == 1.5
+    assert resolve_effective_style_loss_cap_pct("conservative", 0.25) == 1.0
+    assert resolve_effective_style_loss_cap_pct("aggressive", 0.25) == 3.0
+    assert resolve_effective_style_loss_cap_pct("ultra_aggressive", 0.5) is None
+
+    # Coordinator _build_entry_decision 严格执行防御期 B 级（0.375x -> 1.88%）与正常 A 级（1.0x -> 5.0%）封顶
+    cfg_bal = {
+        "symbols": ["ETHUSDT"],
+        "tradingStyle": "balanced",
+        "initialCapital": 10000.0,
+        "maxLeverage": 5.0,
+        "traderConfig": {"sniperMode": True},
+        "hardRiskPolicy": {"allowedSymbols": ["ETHUSDT"], "maxDrawdownPct": 32.0},
+    }
+    cio = PlaybookCIOAgent(llm=ScriptedCIOLLM({}), strategy_config=cfg_bal)
+    coord = PlaybookCoordinator(
+        agent_id="ag-v85",
+        session_id="bt:v85",
+        store=InMemoryPlaybookStore(),
+        cio_agent=cio,
+        strategy_config=cfg_bal,
+    )
+    def_b_plan = valid_short.model_copy(
+        update={
+            "applied_risk_multiplier": 0.375,
+            "target_effective_leverage": 1.88,
+            "requested_leverage": 3.0,
+            "stop_loss_price": 1540.0,
+        }
+    )
+    norm_a_plan = valid_short.model_copy(
+        update={
+            "applied_risk_multiplier": 1.0,
+            "target_effective_leverage": 5.0,
+            "requested_leverage": 5.0,
+            "stop_loss_price": 1540.0,
+        }
+    )
+    pb_v85 = TradingPlaybook(
+        agent_id="ag-v85",
+        session_id="bt:v85",
+        version=1,
+        capital_plan=CapitalAllocationPlan(
+            capital_posture="defensive_drawdown",
+            cash_reserve_pct=20.0,
+            deployable_margin_usdt=8000.0,
+            max_single_trade_risk_pct=5.0,
+        ),
+        strategic_view=StrategicHorizonView(bias="bearish"),
+        tactical_view=TacticalHorizonView(regime="range"),
+        action_plans=[def_b_plan, norm_a_plan],
+    )
+    snap_px = SimpleNamespace(timestamp=t0 + timedelta(hours=1), prices={"ETHUSDT": Decimal("1492.5")}, klines={})
+    dec_def_b = coord._build_entry_decision(
+        plan=def_b_plan,
+        playbook=pb_v85,
+        snapshot=snap_px,
+        account=_dummy_account(),
+        capital_snapshot={"current_equity_usdt": 10000.0, "available_balance_usdt": 10000.0},
+        confirm_reason="test-def-b",
+        override_order_type="market",
+    )
+    assert dec_def_b is not None
+    loss_def_b = float(dec_def_b["quantity"]) * (1540.0 - 1492.5)
+    assert loss_def_b == pytest.approx(188.0, abs=0.5)
+
+    dec_norm_a = coord._build_entry_decision(
+        plan=norm_a_plan,
+        playbook=pb_v85,
+        snapshot=snap_px,
+        account=_dummy_account(),
+        capital_snapshot={"current_equity_usdt": 10000.0, "available_balance_usdt": 10000.0},
+        confirm_reason="test-norm-a",
+        override_order_type="market",
+    )
+    assert dec_norm_a is not None
+    loss_norm_a = float(dec_norm_a["quantity"]) * (1540.0 - 1492.5)
+    assert loss_norm_a == pytest.approx(500.0, abs=0.5)
+
+    # CIOAgent 规划期在防御期 B 级下优先降杠杆（可降至 0.25x），保持原 4H 结构止损不被挤进噪点
+    raw_cio_plan = {
+        "symbol": "ETHUSDT",
+        "scenario_group": "ETHUSDT:sniper",
+        "scenario_name": "防御期 B 级反抽空",
+        "direction": "short",
+        "trigger_type": "zone_rejection",
+        "entry_zone_low": 1490.0,
+        "entry_zone_high": 1510.0,
+        "order_type": "market",
+        "stop_loss_price": 1560.0,
+        "tp1_price": 1420.0,
+        "tp2_price": 1340.0,
+        "invalidation_price": 1560.0,
+        "trend_alignment": "range_boundary",
+        "macro_1d_trend": "range",
+    }
+    cap_def = CapitalAllocationPlan(
+        capital_posture="defensive_drawdown",
+        cash_reserve_pct=20.0,
+        deployable_margin_usdt=8000.0,
+        max_single_trade_risk_pct=5.0,
+    )
+    built_def_b = cio._sanitize_action_plan(
+        raw_item=raw_cio_plan,
+        capital_plan=cap_def,
+        now_utc=t0,
+        default_expires_hours=48,
+        default_tp1_ratio=0.4,
+        default_be_on_tp1=True,
+        symbol_overview={"price": 1485.0, "timeframes": {"1d": {"ema_alignment": "mixed"}}},
+        sniper_mode=True,
+        base_risk_pct=5.0,
+        consecutive_losses=0,
+        macro_1d_bias_fallback="range",
+    )
+    assert built_def_b is not None
+    assert built_def_b.applied_risk_multiplier == pytest.approx(0.375, abs=1e-3)
+    assert built_def_b.stop_loss_price == pytest.approx(1560.0, abs=1e-4)
+    assert built_def_b.target_effective_leverage is not None and built_def_b.target_effective_leverage < 0.50
+    implied_cio_loss_pct = built_def_b.target_effective_leverage * (abs(1500.0 - 1560.0) / 1500.0) * 100.0
+    assert implied_cio_loss_pct <= 1.88 + 0.05
+
+
+def test_v8_6_doji_rejection_breakout_gate_and_dual_track_oco():
+    """验证 V8.6：对称十字陀螺/弱量反向长影拦截、突破放量与盈亏比门禁、以及双轨 OCO 互不误打断重规划。"""
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+    from trader.playbook.watcher import PlaybookWatcher
+
+    t0 = datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _bar(ts: datetime, o: float, h: float, l: float, c: float, v: float = 1000.0) -> dict:
+        return {"timestamp": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+    watcher = PlaybookWatcher()
+    base_hist = [_bar(t0 - timedelta(hours=25 - i), 1440.0, 1445.0, 1435.0, 1440.0, 1000.0) for i in range(24)]
+
+    short_plan = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="4H 阻力空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1442.0,
+        entry_zone_high=1465.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1490.0,
+        tp1_price=1406.0,
+        tp2_price=1332.0,
+        invalidation_price=1490.0,
+        created_at=t0,
+    )
+
+    # 1) 复现 RT03 对称十字陀螺（uw=44%, lw=41%, vol=1.70x）-> 必须拒绝！
+    rt03_doji = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1442.24")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1439.72, 1449.59, 1432.76, 1442.24, 1700.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(short_plan, rt03_doji, t0 + timedelta(hours=1))[0] is False
+
+    # 2) 复现 RT04 弱量收阳长上影（vol=0.89x, c>o, uw=62%）-> 必须拒绝！
+    rt04_weak_bull_wick = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1445.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1441.0, 1456.0, 1439.5, 1445.0, 890.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(short_plan, rt04_weak_bull_wick, t0 + timedelta(hours=1))[0] is False
+
+    # 3) 放量净长上影（vol=1.38x, uw=55%, lw=14%）-> 正常放行！
+    clean_high_vol_wick = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1445.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1441.0, 1460.0, 1438.0, 1445.0, 1380.0)]}},
+        klines={},
+    )
+    ok_clean, tag_clean = watcher._evaluate_zone_rejection_entry(short_plan, clean_high_vol_wick, t0 + timedelta(hours=1))
+    assert ok_clean is True and "放量长上影滞涨" in tag_clean
+
+    # 4) breakout_close 放量与真实盈亏比门禁（breakdown_below）
+    brk_short = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="4H 放量下破接力",
+        direction="short",
+        trigger_type="breakdown_below",
+        entry_zone_low=1410.0,
+        entry_zone_high=1420.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1455.0,
+        tp1_price=1375.0,
+        tp2_price=1320.0,
+        invalidation_price=1455.0,
+        created_at=t0,
+    )
+    # 4a) 缩量假突破 (vol=0.80x) -> 拒绝
+    low_vol_brk = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1412.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1425.0, 1426.0, 1410.0, 1412.0, 800.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_breakout_close_entry(brk_short, low_vol_brk, t0 + timedelta(hours=1), 1412.0, 1410.0, 1426.0)[0] is False
+
+    # 4b) 追飞低赔率 (c=1395, SL=1455 -> dist=60, TP2=1320 -> RR2=1.25R < 1.40R) -> 拒绝
+    low_rr_brk = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1395.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1422.0, 1424.0, 1393.0, 1395.0, 1800.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_breakout_close_entry(brk_short, low_rr_brk, t0 + timedelta(hours=1), 1395.0, 1393.0, 1424.0)[0] is False
+
+    # 4c) 放量好赔率实体下破 (vol=1.60x, c=1412, SL=1455 -> dist=43, TP1=1375 -> RR1=0.86R, TP2=1320 -> RR2=2.14R) -> 放行
+    good_brk = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1412.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": base_hist + [_bar(t0, 1426.0, 1427.0, 1409.0, 1412.0, 1600.0)]}},
+        klines={},
+    )
+    ok_gbrk, tag_gbrk = watcher._evaluate_breakout_close_entry(brk_short, good_brk, t0 + timedelta(hours=1), 1412.0, 1409.0, 1427.0)
+    assert ok_gbrk is True and "1H 实体收盘下破确认" in tag_gbrk
+
+    # 5) 双轨 OCO 护栏：同 scenario_group 下 A 轨 zone_rejection 触及 cancel_if_price(1425)，
+    # B 轨 breakdown_below(1410-1420) 同拍触发 -> 不提前触发 needs_replan，B 轨进入 direct_market_entries！
+    track_a = short_plan.model_copy(
+        update={
+            "plan_id": "plan-a-rej",
+            "entry_zone_low": 1445.0,
+            "entry_zone_high": 1465.0,
+            "cancel_if_price": 1425.0,
+            "invalidation_price": 1490.0,
+        }
+    )
+    track_b = brk_short.model_copy(update={"plan_id": "plan-b-brk"})
+    pb_dual = TradingPlaybook(
+        agent_id="ag-dual",
+        session_id="bt:dual",
+        version=1,
+        as_of=t0,
+        next_tactical_review_at=t0 + timedelta(hours=12),
+        next_strategic_review_at=t0 + timedelta(days=7),
+        capital_plan=CapitalAllocationPlan(cash_reserve_pct=20.0, deployable_margin_usdt=8000.0, max_single_trade_risk_pct=5.0),
+        strategic_view=StrategicHorizonView(bias="bearish"),
+        tactical_view=TacticalHorizonView(regime="trend"),
+        action_plans=[track_a, track_b],
+    )
+    res_dual = watcher.evaluate(
+        playbook=pb_dual,
+        snapshot=good_brk,
+        account=_dummy_account(),
+        capital_snapshot={"current_equity_usdt": 10000.0, "capital_posture": "normal_accumulation"},
+        now=t0 + timedelta(hours=1),
+        trader_config={"sniperMode": True, "enableVolatilityShockWakeup": False},
+    )
+    assert res_dual.needs_replan is False
+    assert [p.plan_id for p in res_dual.direct_market_entries] == ["plan-b-brk"]
+    upd_a = next(p for p in res_dual.updated_playbook.action_plans if p.plan_id == "plan-a-rej")
+    assert upd_a.status == "invalidated"
+
+
+def test_v8_7_4h_breathing_trailing_stop_and_breakout_tp2_gate():
+    """验证 V8.7：TP1 后 4H 近3根趋势呼吸追踪不洗飞主浪，以及突破单解除错位 RR1 限制（复现 RT01 与 v63）。"""
+    from backtest.virtual_account import VirtualAccount
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+    from trader.playbook.watcher import PlaybookWatcher
+
+    t0 = datetime(2026, 12, 4, 6, 0, tzinfo=timezone.utc)
+
+    def _bar(ts: datetime, o: float, h: float, l: float, c: float, v: float = 1000.0) -> dict:
+        return {"timestamp": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+    watcher = PlaybookWatcher()
+    acct = VirtualAccount(initial_capital=Decimal("10000"))
+    acct.open_short("ETHUSDT", Decimal("8"), Decimal("1636"), t0, leverage=Decimal("3"))
+
+    plan = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="RT01 4H 主跌浪空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1635.0,
+        entry_zone_high=1660.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1675.0,
+        current_stop_loss=1634.85,
+        breakeven_moved=True,
+        tp1_price=1560.0,
+        tp1_close_ratio=0.4,
+        tp1_executed_at=t0 + timedelta(hours=8),
+        tp2_price=1420.0,
+        invalidation_price=1675.0,
+        status="tp1_hit",
+        entry_price=1636.0,
+        entry_quantity=8.0,
+        entry_time=t0,
+        created_at=t0 - timedelta(hours=2),
+    )
+    pb = TradingPlaybook(
+        agent_id="ag-v87",
+        session_id="bt:v87",
+        version=1,
+        as_of=t0,
+        next_tactical_review_at=t0 + timedelta(hours=24),
+        next_strategic_review_at=t0 + timedelta(days=7),
+        capital_plan=CapitalAllocationPlan(cash_reserve_pct=20.0, deployable_margin_usdt=8000.0, max_single_trade_risk_pct=5.0),
+        strategic_view=StrategicHorizonView(bias="bearish"),
+        tactical_view=TacticalHorizonView(regime="trend"),
+        action_plans=[plan],
+    )
+
+    # 1a) RT01 正常反抽至 1567（高于 TP1=1560，未延续下破）：绝不收紧止损到 1597，保留 1634.85 保护主跌浪！
+    bars_4h_bounce = [
+        _bar(t0 + timedelta(hours=2), 1633.0, 1651.0, 1545.0, 1555.0),
+        _bar(t0 + timedelta(hours=6), 1555.0, 1589.6, 1535.0, 1569.0),
+        _bar(t0 + timedelta(hours=10), 1569.0, 1575.0, 1550.0, 1567.0),
+    ]
+    bounce_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=14),
+        prices={"ETHUSDT": Decimal("1567.2")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=13), open=1569.0, high=1573.0, low=1562.0, close=1567.2)},
+        multi_tf_klines={"ETHUSDT": {"1h": [], "4h": bars_4h_bounce}},
+        klines={},
+    )
+    res_bounce = watcher.evaluate(
+        playbook=pb,
+        snapshot=bounce_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 10500.0},
+        now=t0 + timedelta(hours=14),
+        trader_config={"sniperMode": True, "dynamicTp2Trailing": True},
+    )
+    assert not any(a["kind"] == "trailing_stop_update" for a in res_bounce.auto_actions)
+    assert res_bounce.updated_playbook.action_plans[0].current_stop_loss == pytest.approx(1634.85, abs=1e-4)
+
+    # 1b) 价格延续跌破 TP1 至 1490，近 3 根 4H 高点下移至 [1589, 1564, 1530] -> 稳健下移止损且留足 0.60×4H ATR 呼吸位
+    bars_4h_ext = [
+        _bar(t0 + timedelta(hours=6), 1585.0, 1589.0, 1545.0, 1558.0),
+        _bar(t0 + timedelta(hours=10), 1558.0, 1564.0, 1515.0, 1525.0),
+        _bar(t0 + timedelta(hours=14), 1525.0, 1530.0, 1485.0, 1490.0),
+    ]
+    # ATR(4H) = avg(49, 45) = 47 -> cand_sl = 1589 + 0.60*47 = 1617.2
+    ext_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=18),
+        prices={"ETHUSDT": Decimal("1490.0")},
+        current_bars={"ETHUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=17), open=1510.0, high=1512.0, low=1488.0, close=1490.0)},
+        multi_tf_klines={"ETHUSDT": {"1h": [], "4h": bars_4h_ext}},
+        klines={},
+    )
+    res_ext = watcher.evaluate(
+        playbook=pb,
+        snapshot=ext_snap,
+        account=acct,
+        capital_snapshot={"current_equity_usdt": 11100.0},
+        now=t0 + timedelta(hours=18),
+        trader_config={"sniperMode": True, "dynamicTp2Trailing": True},
+    )
+    upd_acts = [a for a in res_ext.auto_actions if a["kind"] == "trailing_stop_update"]
+    assert len(upd_acts) == 1
+    assert upd_acts[0]["stop_loss_price"] == pytest.approx(1589.0 + 0.60 * 47.0, abs=0.2)
+    assert upd_acts[0]["stop_loss_price"] < 1634.85
+
+    # 2) 复现 v63 突破浪：breakout_above [1508.4, 1514.0], SL=1480, TP1=1540, TP2=1610，
+    # 1H 放量实体大阳收在 1528.14（距近端 TP1 仅 0.25R，但未打穿 TP1 且 TP2=1.70R >= 1.40R）-> 正常放行！
+    t_brk = datetime(2026, 12, 19, 0, 0, tzinfo=timezone.utc)
+    v63_brk = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="v63 放量突破",
+        direction="long",
+        trigger_type="breakout_above",
+        entry_zone_low=1508.4,
+        entry_zone_high=1514.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1480.0,
+        tp1_price=1540.0,
+        tp2_price=1610.0,
+        invalidation_price=1480.0,
+        created_at=t_brk,
+    )
+    hist_v63 = [_bar(t_brk - timedelta(hours=24 - i), 1495.0, 1502.0, 1490.0, 1498.0, 1000.0) for i in range(24)]
+    v63_snap = SimpleNamespace(
+        timestamp=t_brk + timedelta(hours=6),
+        prices={"ETHUSDT": Decimal("1528.14")},
+        multi_tf_klines={"ETHUSDT": {"1h": hist_v63 + [_bar(t_brk + timedelta(hours=5), 1499.03, 1540.0, 1493.45, 1528.14, 2000.0)]}},
+        klines={},
+    )
+    ok_v63, tag_v63 = watcher._evaluate_breakout_close_entry(v63_brk, v63_snap, t_brk + timedelta(hours=6), 1528.14, 1493.45, 1540.0)
+    assert ok_v63 is True and "1H 实体收盘上破确认" in tag_v63
+
+
+def test_v8_8_atr_normalized_multi_asset_gold_and_touched_now_unlock():
+    """验证 V8.8：1H ATR 全资产归一化（救活黄金 XAUTUSDT）与 touched_now 强拒绝解锁（保留隔拍追单拦截）。"""
+    from backtest.virtual_account import VirtualAccount
+    from trader.playbook.schemas import (
+        ActionPlanItem,
+        CapitalAllocationPlan,
+        StrategicHorizonView,
+        TacticalHorizonView,
+        TradingPlaybook,
+    )
+    from trader.playbook.watcher import PlaybookWatcher
+
+    t0 = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+
+    def _bar(ts: datetime, o: float, h: float, l: float, c: float, v: float = 1000.0) -> dict:
+        return {"timestamp": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+
+    watcher = PlaybookWatcher()
+
+    # 1) 黄金 XAUTUSDT 低波动适配：价格 3650，1H ATR ≈ 9.0 U (0.25%)
+    gold_hist = [_bar(t0 - timedelta(hours=24 - i), 3648.0, 3654.0, 3645.0, 3649.0, 1000.0) for i in range(24)]
+    gold_short = ActionPlanItem(
+        symbol="XAUTUSDT",
+        scenario_group="XAUTUSDT:sniper",
+        scenario_name="黄金 4H 阻力空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=3650.0,
+        entry_zone_high=3658.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=3670.0,
+        tp1_price=3634.0,
+        tp2_price=3610.0,
+        invalidation_price=3670.0,
+        created_at=t0,
+    )
+    # 1a) 振幅 9.0 U (0.25% >= 0.75 * 9.0)、TP1 距离 14.5 U (0.40% >= 0.50 * 9.0) -> 黄金正常触发！
+    gold_ok_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"XAUTUSDT": Decimal("3648.5")},
+        multi_tf_klines={"XAUTUSDT": {"1h": gold_hist + [_bar(t0, 3654.0, 3657.0, 3648.0, 3648.5, 1200.0)]}},
+        klines={},
+    )
+    ok_g, tag_g = watcher._evaluate_zone_rejection_entry(gold_short, gold_ok_snap, t0 + timedelta(hours=1))
+    assert ok_g is True and "阴线受阻反包" in tag_g
+
+    # 1b) 振幅 5.0 U (< 0.75 * 9.0 = 6.75 U) 黄金小噪点 -> 依然拦截！
+    gold_noise_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"XAUTUSDT": Decimal("3650.0")},
+        multi_tf_klines={"XAUTUSDT": {"1h": gold_hist + [_bar(t0, 3653.5, 3654.5, 3649.5, 3650.0, 1200.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(gold_short, gold_noise_snap, t0 + timedelta(hours=1))[0] is False
+
+    # 1c) 黄金低波动突破单 (range=9.0 U = 0.25% >= 0.70 * 9.0) -> 正常触发！
+    gold_brk = ActionPlanItem(
+        symbol="XAUTUSDT",
+        scenario_group="XAUTUSDT:sniper",
+        scenario_name="黄金 1H 放量上破",
+        direction="long",
+        trigger_type="breakout_above",
+        entry_zone_low=3652.0,
+        entry_zone_high=3656.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=3638.0,
+        tp1_price=3670.0,
+        tp2_price=3695.0,
+        invalidation_price=3638.0,
+        created_at=t0,
+    )
+    gold_brk_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"XAUTUSDT": Decimal("3658.0")},
+        multi_tf_klines={"XAUTUSDT": {"1h": gold_hist + [_bar(t0, 3650.0, 3659.0, 3650.0, 3658.0, 1400.0)]}},
+        klines={},
+    )
+    ok_gb, tag_gb = watcher._evaluate_breakout_close_entry(gold_brk, gold_brk_snap, t0 + timedelta(hours=1), 3658.0, 3650.0, 3659.0)
+    assert ok_gb is True and "1H 实体收盘上破确认" in tag_gb
+
+    # 2) touched_now 强拒绝解锁 vs touched_prev 隔拍追单拦截（ETH ATR ≈ 15.0 U）
+    eth_hist = [_bar(t0 - timedelta(hours=24 - i), 1810.0, 1820.0, 1805.0, 1811.0, 1000.0) for i in range(24)]
+    eth_short = ActionPlanItem(
+        symbol="ETHUSDT",
+        scenario_group="ETHUSDT:sniper",
+        scenario_name="ETH 11月阻力空",
+        direction="short",
+        trigger_type="zone_rejection",
+        entry_zone_low=1812.0,
+        entry_zone_high=1830.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=1850.0,
+        tp1_price=1750.0,
+        tp2_price=1650.0,
+        invalidation_price=1850.0,
+        created_at=t0,
+    )
+    # 2a) 当根刺入 1812-1830 并强拒绝收在 1801.0（偏离下沿 11 U = 0.61% <= max(18*0.85=15.3, 1.25*15=18.75)），vol=0.95x -> 放行！
+    touched_now_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1801.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": eth_hist + [_bar(t0, 1818.0, 1820.0, 1800.0, 1801.0, 950.0)]}},
+        klines={},
+    )
+    ok_tn, tag_tn = watcher._evaluate_zone_rejection_entry(eth_short, touched_now_snap, t0 + timedelta(hours=1))
+    assert ok_tn is True and "阴线受阻反包" in tag_tn
+
+    # 2a-weak) V8.9 缩量假反包拦截：同形态但 vol=0.75x (< 0.90x 底线) -> 拒绝！
+    weak_vol_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"ETHUSDT": Decimal("1801.0")},
+        multi_tf_klines={"ETHUSDT": {"1h": eth_hist + [_bar(t0, 1818.0, 1820.0, 1800.0, 1801.0, 750.0)]}},
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(eth_short, weak_vol_snap, t0 + timedelta(hours=1))[0] is False
+
+    # 2a-be) V8.9 TP1 保本成本缓冲 0.16%（覆盖真实 Taker 止损手续费 + 滑点）
+    assert PlaybookWatcher.BREAKEVEN_FEE_BUFFER_RATIO == 0.0016
+    be_acct = VirtualAccount(initial_capital=Decimal("10000"))
+    be_acct.open_long("XAUUSDT", Decimal("1"), Decimal("3600"), t0, leverage=Decimal("3"))
+    be_plan = ActionPlanItem(
+        symbol="XAUUSDT",
+        scenario_group="XAUUSDT:sniper",
+        scenario_name="黄金 TP1 保本缓冲",
+        direction="long",
+        status="in_position",
+        trigger_type="zone_rejection",
+        entry_zone_low=3595.0,
+        entry_zone_high=3605.0,
+        entry_price=3600.0,
+        entry_quantity=1.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=3570.0,
+        current_stop_loss=3570.0,
+        tp1_price=3630.0,
+        tp2_price=3680.0,
+        invalidation_price=3570.0,
+        move_sl_to_breakeven_on_tp1=True,
+        created_at=t0,
+    )
+    be_pb = TradingPlaybook(
+        agent_id="a-v89",
+        session_id="s-v89",
+        version=1,
+        as_of=t0,
+        next_tactical_review_at=t0 + timedelta(hours=24),
+        next_strategic_review_at=t0 + timedelta(days=7),
+        strategic_view=StrategicHorizonView(bias="bullish"),
+        tactical_view=TacticalHorizonView(regime="trend"),
+        capital_plan=CapitalAllocationPlan(
+            cash_reserve_pct=20.0,
+            deployable_margin_usdt=8000.0,
+            max_single_trade_risk_pct=5.0,
+        ),
+        action_plans=[be_plan],
+    )
+    be_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=1),
+        prices={"XAUUSDT": Decimal("3631.0")},
+        current_bars={"XAUUSDT": SimpleNamespace(high=Decimal("3632.0"), low=Decimal("3620.0"), close=Decimal("3631.0"))},
+        multi_tf_klines={},
+        klines={},
+    )
+    be_res = watcher.evaluate(
+        playbook=be_pb,
+        snapshot=be_snap,
+        account=be_acct,
+        capital_snapshot={"current_equity_usdt": 10000.0},
+        now=t0 + timedelta(hours=1),
+    )
+    tp1_actions = [a for a in be_res.auto_actions if a.get("action") == "reduce_long"]
+    assert len(tp1_actions) == 1
+    be_entry_px = float(be_acct.get_position("XAUUSDT").entry_price)
+    assert tp1_actions[0]["breakeven_sl_price"] == round(be_entry_px * 1.0016, 6)
+
+    # 2b) 隔拍追单（prev碰区，当根未碰区，收在 1801.0 偏离下沿 11 U > max(18*0.45=8.1, 0.55*15=8.25)）-> 拦截！
+    touched_prev_chase = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=2),
+        prices={"ETHUSDT": Decimal("1801.0")},
+        multi_tf_klines={
+            "ETHUSDT": {
+                "1h": eth_hist
+                + [
+                    _bar(t0, 1814.0, 1818.0, 1807.0, 1808.0, 1000.0),
+                    _bar(t0 + timedelta(hours=1), 1808.0, 1808.2, 1800.0, 1801.0, 1200.0),
+                ]
+            }
+        },
+        klines={},
+    )
+    assert watcher._evaluate_zone_rejection_entry(eth_short, touched_prev_chase, t0 + timedelta(hours=2))[0] is False
+
+    # 3) 黄金低波动 TP2 动态延展衰竭全平（total=9.5 U = 0.26% >= 0.90 * 9.0 U = 8.1 U）
+    acct_g = VirtualAccount(initial_capital=Decimal("10000"))
+    acct_g.open_long("XAUTUSDT", Decimal("2"), Decimal("3620"), t0, leverage=Decimal("3"))
+    g_long_plan = ActionPlanItem(
+        symbol="XAUTUSDT",
+        scenario_group="XAUTUSDT:sniper",
+        scenario_name="黄金多头追踪",
+        direction="long",
+        trigger_type="zone_rejection",
+        entry_zone_low=3615.0,
+        entry_zone_high=3625.0,
+        order_type="market",
+        risk_pct_equity=5.0,
+        requested_leverage=3.0,
+        stop_loss_price=3600.0,
+        current_stop_loss=3646.0,
+        breakeven_moved=True,
+        tp1_price=3640.0,
+        tp1_executed_at=t0 + timedelta(hours=2),
+        tp2_price=3650.0,
+        tp2_trailing_activated=True,
+        invalidation_price=3600.0,
+        status="tp1_hit",
+        entry_price=3620.0,
+        entry_quantity=2.0,
+        entry_time=t0,
+        created_at=t0 - timedelta(hours=1),
+    )
+    pb_g = TradingPlaybook(
+        agent_id="ag-gold",
+        session_id="bt:gold",
+        version=1,
+        as_of=t0,
+        next_tactical_review_at=t0 + timedelta(hours=24),
+        next_strategic_review_at=t0 + timedelta(days=7),
+        capital_plan=CapitalAllocationPlan(cash_reserve_pct=20.0, deployable_margin_usdt=8000.0, max_single_trade_risk_pct=5.0),
+        strategic_view=StrategicHorizonView(bias="bullish"),
+        tactical_view=TacticalHorizonView(regime="trend"),
+        action_plans=[g_long_plan],
+    )
+    g_exh_snap = SimpleNamespace(
+        timestamp=t0 + timedelta(hours=4),
+        prices={"XAUTUSDT": Decimal("3652.0")},
+        current_bars={"XAUTUSDT": SimpleNamespace(timestamp=t0 + timedelta(hours=3), open=3651.0, high=3660.0, low=3650.5, close=3652.0)},
+        multi_tf_klines={
+            "XAUTUSDT": {
+                "1h": gold_hist + [_bar(t0 + timedelta(hours=3), 3651.0, 3660.0, 3650.5, 3652.0, 1200.0)],
+                "4h": [],
+            }
+        },
+        klines={},
+    )
+    res_g_exh = watcher.evaluate(
+        playbook=pb_g,
+        snapshot=g_exh_snap,
+        account=acct_g,
+        capital_snapshot={"current_equity_usdt": 10064.0},
+        now=t0 + timedelta(hours=4),
+        trader_config={"sniperMode": True, "dynamicTp2Trailing": True},
+    )
+    assert any(a["kind"] == "tp2_dynamic_exit" for a in res_g_exh.auto_actions)
 
 
 

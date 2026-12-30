@@ -20,20 +20,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lib.okx.okx_market_service import OkxMarketService
 from lib.okx.symbol_utils import normalize_okx_symbol
 from lib.okx.stock_perps import (
+    OKX_COMMODITY_INST_CATEGORY,
     OKX_STOCK_INST_CATEGORY,
+    POPULAR_COMMODITY_PERPS,
     POPULAR_US_STOCK_PERPS,
+    all_commodity_perp_bases,
     all_stock_perp_bases,
+    commodity_perp_inst_id,
     extract_stock_perp_base,
+    get_commodity_perp_meta,
     get_stock_perp_meta,
+    register_commodity_perp_bases,
     register_stock_perp_bases,
     stock_perp_inst_id,
 )
 from app.v1.crud import favorite_symbol_crud
 
 _POPULAR_BASES = frozenset(item["base"] for item in POPULAR_US_STOCK_PERPS)
+_POPULAR_COMMODITY_BASES = frozenset(item["base"] for item in POPULAR_COMMODITY_PERPS)
 # 股票永续 instruments 进程内缓存：(monotonic 时间戳, {base: instrument})
 _STOCK_INSTRUMENTS_TTL_SECONDS = 600
 _STOCK_INSTRUMENTS_CACHE: Tuple[float, Dict[str, Dict]] = (0.0, {})
+# 大宗商品永续 instruments 进程内缓存：(monotonic 时间戳, {base: instrument})
+_COMMODITY_INSTRUMENTS_CACHE: Tuple[float, Dict[str, Dict]] = (0.0, {})
 # 全市场 Tickers 进程内短缓存：inst_type -> (monotonic 时间戳, {instId: ticker})
 _ALL_TICKERS_TTL_SECONDS = 15
 _ALL_TICKERS_CACHE: Dict[str, Tuple[float, Dict[str, Dict[str, Any]]]] = {}
@@ -200,7 +209,8 @@ class MarketService:
             except Exception as exc:
                 logger.warning(f"获取美股永续列表失败，跳过: {exc}")
                 stock_items = []
-            keyword_upper = (keyword or "").strip().upper()
+            keyword_raw = (keyword or "").strip()
+            keyword_upper = keyword_raw.upper()
             for item in stock_items:
                 if keyword_upper and keyword_upper not in item["symbol"] and keyword_upper not in item["name"].upper():
                     continue
@@ -209,6 +219,30 @@ class MarketService:
                     "baseAsset": item["baseAsset"],
                     "quoteAsset": "USDT",
                     "assetClass": "us_stock",
+                    "instType": "SWAP",
+                    "name": item["name"],
+                })
+
+            # 大宗商品永续（黄金/白银/原油等）同样仅存在 -USDT-SWAP，不阻断主搜索
+            try:
+                commodity_items = await self.list_commodity_perps()
+            except Exception as exc:
+                logger.warning(f"获取大宗商品永续列表失败，跳过: {exc}")
+                commodity_items = []
+            commodity_group_hit = keyword_raw in {"商品", "大宗", "贵金属", "大宗商品"}
+            for item in commodity_items:
+                if (
+                    keyword_upper
+                    and not commodity_group_hit
+                    and keyword_upper not in item["symbol"]
+                    and keyword_upper not in item["name"].upper()
+                ):
+                    continue
+                result.append({
+                    "symbol": item["symbol"],
+                    "baseAsset": item["baseAsset"],
+                    "quoteAsset": "USDT",
+                    "assetClass": "commodity",
                     "instType": "SWAP",
                     "name": item["name"],
                 })
@@ -270,6 +304,64 @@ class MarketService:
                 "name": meta["name"],
                 "category": meta["category"],
                 "popular": base in _POPULAR_BASES,
+                "maxLeverage": spec.get("lever"),
+                "lotSz": spec.get("lotSz"),
+                "minSz": spec.get("minSz"),
+            })
+        return result
+
+    async def list_commodity_perps(self, popular_only: bool = False) -> List[Dict]:
+        """列出 OKX 大宗商品（黄金/白银/原油等）USDT 永续合约。
+
+        优先读交易所 /public/instruments（instCategory=4, state=live）并登记新上线标的；
+        交易所不可用时回退到本地注册表。热门标的排在前面。
+        """
+        bases: List[str] = []
+        specs: Dict[str, Dict] = {}
+        if not popular_only:
+            global _COMMODITY_INSTRUMENTS_CACHE
+            cached_at, cached_specs = _COMMODITY_INSTRUMENTS_CACHE
+            if cached_specs and (time.monotonic() - cached_at) < _STOCK_INSTRUMENTS_TTL_SECONDS:
+                specs = dict(cached_specs)
+                bases = list(specs.keys())
+            else:
+                try:
+                    rows = await self._get_market_service().api.get_instruments("SWAP")
+                    for row in rows or []:
+                        inst_id = str(row.get("instId", ""))
+                        if (
+                            str(row.get("instCategory", "")) == OKX_COMMODITY_INST_CATEGORY
+                            and inst_id.endswith("-USDT-SWAP")
+                            and row.get("state", "live") == "live"
+                        ):
+                            base = inst_id[: -len("-USDT-SWAP")]
+                            bases.append(base)
+                            specs[base] = row
+                    if specs:
+                        register_commodity_perp_bases(bases)
+                        _COMMODITY_INSTRUMENTS_CACHE = (time.monotonic(), dict(specs))
+                except Exception as exc:
+                    logger.warning(f"拉取 OKX 大宗商品永续 instruments 失败，使用本地注册表: {exc}")
+                    bases = []
+            if not bases:
+                bases = all_commodity_perp_bases()
+
+        popular = [item["base"] for item in POPULAR_COMMODITY_PERPS]
+        live_set = set(bases)
+        ordered = [b for b in popular if popular_only or b in live_set]
+        ordered += sorted(b for b in live_set if b not in set(popular))
+
+        result: List[Dict] = []
+        for base in ordered:
+            meta = get_commodity_perp_meta(base)
+            spec = specs.get(base) or {}
+            result.append({
+                "symbol": commodity_perp_inst_id(base),
+                "canonical": f"{base}USDT",
+                "baseAsset": base,
+                "name": meta["name"],
+                "category": meta["category"],
+                "popular": base in _POPULAR_COMMODITY_BASES,
                 "maxLeverage": spec.get("lever"),
                 "lotSz": spec.get("lotSz"),
                 "minSz": spec.get("minSz"),

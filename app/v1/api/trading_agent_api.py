@@ -333,6 +333,7 @@ async def pin_trading_agent(
 async def stop_trading_agent(
     agent_id: str,
     close_positions: bool = Query(False, description="是否同时平掉所有持仓"),
+    cancel_pending_orders: bool = Query(True, description="停止时是否自动撤销本 Agent 托管的在途入场挂单（不影响持仓止盈止损保护单）"),
     session: AsyncSession = Depends(get_db_session),
     current_user: UserModel = Depends(get_current_user),
     service: TradingAgentService = Depends(get_trading_agent_service)
@@ -341,13 +342,15 @@ async def stop_trading_agent(
     停止指定交易 Agent
     
     - **close_positions**: 是否同时平掉所有持仓并撤销未成交订单
+    - **cancel_pending_orders**: 停止时是否自动撤销本 Agent 托管的在途入场挂单（不影响持仓止盈止损保护单）
     """
     try:
         success, message = await service.stop(
             session=session,
             agent_id=agent_id,
             user_id=current_user.id,
-            close_positions=close_positions
+            close_positions=close_positions,
+            cancel_pending_orders=cancel_pending_orders,
         )
         
         if not success:

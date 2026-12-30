@@ -14,9 +14,13 @@ from app.v1.services.exchange_account_service import ExchangeAccountService
 from models.inner_models.exchange_account_model import BindStatus, ExchangeAccountModel, ExchangeCode
 from lib.okx.okx_api import ApiService
 from lib.okx.stock_perps import (
+    OKX_COMMODITY_INST_CATEGORY,
     OKX_STOCK_INST_CATEGORY,
+    POPULAR_COMMODITY_PERPS,
     POPULAR_US_STOCK_PERPS,
+    get_commodity_perp_meta,
     get_stock_perp_meta,
+    register_commodity_perp_bases,
     register_stock_perp_bases,
 )
 from lib.okx.utils import NonRetryableRequestError
@@ -52,34 +56,51 @@ class ManualTradingService:
             "BNB-USDT-SWAP": 3, "XRP-USDT-SWAP": 4, "DOGE-USDT-SWAP": 5,
             "BTC-USDT": 0, "ETH-USDT": 1, "SOL-USDT": 2, "BNB-USDT": 3,
         }
+        popular_commodity_order = {
+            f"{item['base']}-USDT-SWAP": 6 + idx
+            for idx, item in enumerate(POPULAR_COMMODITY_PERPS)
+        }
         popular_stock_order = {
-            f"{item['base']}-USDT-SWAP": 10 + idx
+            f"{item['base']}-USDT-SWAP": 20 + idx
             for idx, item in enumerate(POPULAR_US_STOCK_PERPS)
         }
 
         discovered_stock_bases: List[str] = []
+        discovered_commodity_bases: List[str] = []
         result = []
         for item in instruments:
             inst_id = item.get("instId", "")
             parts = inst_id.split("-")
             base_ccy = item.get("baseCcy") or item.get("ctValCcy") or (parts[0] if parts else "")
             quote_ccy = item.get("quoteCcy") or item.get("settleCcy") or (parts[1] if len(parts) > 1 else "")
+            inst_cat = str(item.get("instCategory") or "")
             is_us_stock = (
-                str(item.get("instCategory") or "") == OKX_STOCK_INST_CATEGORY
+                inst_cat == OKX_STOCK_INST_CATEGORY
                 and inst_id.endswith("-USDT-SWAP")
             )
-            stock_name = None
+            is_commodity = (
+                inst_cat == OKX_COMMODITY_INST_CATEGORY
+                and inst_id.endswith("-USDT-SWAP")
+            )
+            asset_class = "crypto"
+            display_name = None
             if is_us_stock and base_ccy:
+                asset_class = "us_stock"
                 discovered_stock_bases.append(base_ccy)
-                stock_name = get_stock_perp_meta(base_ccy).get("name")
+                display_name = get_stock_perp_meta(base_ccy).get("name")
+            elif is_commodity and base_ccy:
+                asset_class = "commodity"
+                discovered_commodity_bases.append(base_ccy)
+                display_name = get_commodity_perp_meta(base_ccy).get("name")
 
             if keyword_upper:
                 matched = (
                     keyword_upper in inst_id.upper()
                     or keyword_upper in base_ccy.upper()
                     or keyword_upper in quote_ccy.upper()
-                    or (stock_name and keyword_upper in stock_name.upper())
+                    or (display_name and keyword_upper in display_name.upper())
                     or (is_us_stock and keyword_raw in {"美股", "股票", "STOCK", "US", "us", "stock"})
+                    or (is_commodity and keyword_raw in {"大宗", "商品", "贵金属", "大宗商品", "黄金", "COMMODITY", "commodity"})
                 )
                 if not matched:
                     continue
@@ -95,20 +116,25 @@ class ManualTradingService:
                     "lotSz": item.get("lotSz") or None,
                     "minSz": item.get("minSz") or None,
                     "state": item.get("state") or None,
-                    "assetClass": "us_stock" if is_us_stock else "crypto",
-                    "name": stock_name,
+                    "assetClass": asset_class,
+                    "name": display_name,
                     "maxLeverage": item.get("lever") or None,
                 }
             )
 
         if discovered_stock_bases:
             register_stock_perp_bases(discovered_stock_bases)
+        if discovered_commodity_bases:
+            register_commodity_perp_bases(discovered_commodity_bases)
 
         def _sort_key(row: Dict) -> Tuple[int, int, str]:
             inst_id = row["instId"]
             priority = popular_crypto_order.get(
                 inst_id,
-                popular_stock_order.get(inst_id, 1000),
+                popular_commodity_order.get(
+                    inst_id,
+                    popular_stock_order.get(inst_id, 1000),
+                ),
             )
             return (0 if row["state"] == "live" else 1, priority, inst_id)
 

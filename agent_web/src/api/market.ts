@@ -9,8 +9,8 @@ export interface MarketSymbolItem {
   symbol: string
   baseAsset: string
   quoteAsset: string
-  /** crypto：加密；us_stock：美股 USDT 永续 */
-  assetClass?: 'crypto' | 'us_stock'
+  /** crypto：加密；us_stock：美股 USDT 永续；commodity：大宗商品 USDT 永续 */
+  assetClass?: 'crypto' | 'us_stock' | 'commodity'
   instType?: 'SPOT' | 'SWAP'
   name?: string
 }
@@ -65,7 +65,7 @@ export interface FavoriteSymbolItem {
   symbol: string
   canonicalSymbol?: string
   name: string
-  assetClass: 'crypto' | 'us_stock'
+  assetClass: 'crypto' | 'us_stock' | 'commodity'
   instType: 'SWAP' | 'SPOT'
   groupName: string
   pinned: boolean

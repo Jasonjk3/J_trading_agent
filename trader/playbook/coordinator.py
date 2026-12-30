@@ -23,7 +23,7 @@ from trader.playbook.schemas import (
     compute_next_candle_close_utc,
     plan_requires_right_side_confirmation,
 )
-from trader.playbook.sniper_sizing import STYLE_MAX_SINGLE_TRADE_LOSS_PCT
+from trader.playbook.sniper_sizing import resolve_effective_style_loss_cap_pct
 from trader.playbook.store import PlaybookStore
 from trader.playbook.watcher import PlaybookWatcher, _find_any_position, _find_position
 from trader.risk_kernel import HardRiskPolicy, RiskKernel
@@ -2468,7 +2468,10 @@ class PlaybookCoordinator:
             quantity = min(qty_by_style, qty_by_margin)
             raw_style_c = self.strategy_config.get("tradingStyle")
             style_loss_cap = (
-                STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(str(raw_style_c).strip().lower())
+                resolve_effective_style_loss_cap_pct(
+                    raw_style_c,
+                    getattr(plan, "applied_risk_multiplier", None),
+                )
                 if raw_style_c
                 else None
             )

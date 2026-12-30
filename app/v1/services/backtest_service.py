@@ -512,6 +512,7 @@ class BacktestService:
         total_return = None
         max_drawdown = None
         win_rate = None
+        sharpe_ratio = None
         
         # 优先使用列表查询在 DB 侧抽取的轻量标量摘要，避免触发对 result_statistics 大 JSON 的延迟回表加载
         stats = getattr(backtest, "_list_stats_summary", None)
@@ -521,6 +522,22 @@ class BacktestService:
             total_return = stats.get('totalReturn')
             max_drawdown = stats.get('maxDrawdown')
             win_rate = stats.get('winRate')
+            sharpe_ratio = stats.get('sharpeRatio')
+
+        progress_summary = getattr(backtest, "_list_progress_summary", None)
+        if not isinstance(progress_summary, dict):
+            progress_summary = {}
+        current_step = progress_summary.get("currentStep")
+        total_steps = progress_summary.get("totalSteps")
+        current_time = progress_summary.get("currentTime")
+
+        if backtest.status == BacktestStatus.COMPLETED:
+            progress_val = 100
+        else:
+            progress_val = int(backtest.progress or 0)
+            if progress_val == 0 and total_steps and total_steps > 0 and current_step:
+                progress_val = int(current_step / total_steps * 100)
+            progress_val = max(0, min(100, progress_val))
         
         from backtest.backtest_runner import is_backtest_task_active
 
@@ -528,6 +545,10 @@ class BacktestService:
             "id": backtest.id,
             "name": backtest.name,
             "status": backtest.status.value,
+            "progress": progress_val,
+            "currentStep": current_step,
+            "totalSteps": total_steps,
+            "currentTime": current_time,
             "workerAlive": is_backtest_task_active(backtest.id),
             "agentId": backtest.agent_id,
             "agentName": backtest.agent_name,
@@ -539,6 +560,7 @@ class BacktestService:
             "totalReturn": total_return,
             "maxDrawdown": max_drawdown,
             "winRate": win_rate,
+            "sharpeRatio": sharpe_ratio,
             "createdAt": backtest.created_at.isoformat(),
             "completedAt": backtest.completed_at.isoformat() if backtest.completed_at else None
         }

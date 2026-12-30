@@ -290,14 +290,19 @@ async def get_backtests(
     if not page_ids:
         return []
 
-    # 阶段 2：按主键 IN 点查回表（无 ORDER BY），并仅在 DB 侧抽取列表页所需的 3 个统计标量
+    # 阶段 2：按主键 IN 点查回表（无 ORDER BY），并仅在 DB 侧抽取列表页所需的轻量标量
     stats_col = BacktestTaskModel.result_statistics
+    progress_col = BacktestTaskModel.progress_snapshot
     detail_query = (
         select(
             BacktestTaskModel,
             stats_col["totalReturn"].as_float().label("stat_total_return"),
             stats_col["maxDrawdown"].as_float().label("stat_max_drawdown"),
             stats_col["winRate"].as_float().label("stat_win_rate"),
+            stats_col["sharpeRatio"].as_float().label("stat_sharpe_ratio"),
+            progress_col["currentStep"].as_integer().label("snap_current_step"),
+            progress_col["totalSteps"].as_integer().label("snap_total_steps"),
+            progress_col["currentTime"].as_string().label("snap_current_time"),
         )
         .options(
             load_only(
@@ -305,6 +310,7 @@ async def get_backtests(
                 BacktestTaskModel.user_id,
                 BacktestTaskModel.name,
                 BacktestTaskModel.status,
+                BacktestTaskModel.progress,
                 BacktestTaskModel.agent_id,
                 BacktestTaskModel.agent_name,
                 BacktestTaskModel.exchange,
@@ -326,6 +332,12 @@ async def get_backtests(
             "totalReturn": row.stat_total_return,
             "maxDrawdown": row.stat_max_drawdown,
             "winRate": row.stat_win_rate,
+            "sharpeRatio": row.stat_sharpe_ratio,
+        }
+        bt._list_progress_summary = {
+            "currentStep": row.snap_current_step,
+            "totalSteps": row.snap_total_steps,
+            "currentTime": row.snap_current_time,
         }
         by_id[bt.id] = bt
 

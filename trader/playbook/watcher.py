@@ -442,8 +442,8 @@ class WatcherStepResult:
 class PlaybookWatcher:
     """无状态零 Token 守望器，实盘与回测共用。"""
 
-    # 移保本止损时加 0.08% 手续费缓冲，避免保本单成交后反而净亏手续费
-    BREAKEVEN_FEE_BUFFER_RATIO = 0.0008
+    # 移保本止损时加 0.16% 成本缓冲（覆盖真实 Taker 止损手续费 + 滑点），避免保本单成交后净亏
+    BREAKEVEN_FEE_BUFFER_RATIO = 0.0016
 
     def evaluate(
         self,
@@ -935,7 +935,14 @@ class PlaybookWatcher:
                             vol_win1 = [b[4] for b in bars_1h[-21:-1] if b[4] > 0]
                             vol_ma1 = (sum(vol_win1) / len(vol_win1)) if vol_win1 else 0.0
                             vol_r1 = (v1 / vol_ma1) if (vol_ma1 > 1e-12 and v1 > 0) else 1.0
-                            valid_imp1 = (total1 / c1 >= 0.012) or (total1 / c1 >= 0.008 and vol_r1 >= 1.3)
+                            atr_1h_exit = (
+                                _compute_atr_last(bars_1h[:-1], 14)
+                                or _compute_atr_last(bars_1h, 14)
+                                or (c1 * 0.005)
+                            )
+                            valid_imp1 = (total1 >= 0.90 * atr_1h_exit) or (
+                                total1 >= 0.65 * atr_1h_exit and vol_r1 >= 1.3
+                            )
                             exit_tag = ""
                             if plan.direction == "long":
                                 if valid_imp1 and (upper1 / total1) >= 0.45 and upper1 >= body1 * 1.2:
@@ -959,23 +966,32 @@ class PlaybookWatcher:
                                 })
                                 continue
 
-                    # C) 单调棘轮追踪保护止损：4H 前一已收盘结构低/高点 + 1H EMA20 缓冲 + TP2 利润地板
+                    # C) 单调棘轮追踪保护止损：4H 趋势呼吸位（近 3 根已收盘 4H 极值 + 4H EMA20 + 0.60×4H ATR，仅价格越过 TP1 延续时推进）+ TP2 利润地板
                     bars_4h = _extract_closed_ohlcv_bars(plan.symbol, "4h", snapshot, now_utc)
+                    ema20_4h = _compute_ema_last([b[3] for b in bars_4h], 20) if bars_4h else None
                     atr_1h = _compute_atr_last(bars_1h, 14) if bars_1h else None
                     atr_4h = _compute_atr_last(bars_4h, 14) if bars_4h else None
-                    atr_buf = atr_1h if atr_1h is not None else (atr_4h * 0.5 if atr_4h is not None else cur_px * 0.008)
+                    atr_4h_buf = atr_4h if atr_4h is not None else (atr_1h * 2.0 if atr_1h is not None else cur_px * 0.015)
 
+                    extending_past_tp1 = bool(
+                        plan.tp2_trailing_activated
+                        or plan.tp1_price is None
+                        or (cur_px >= float(plan.tp1_price) if plan.direction == "long" else cur_px <= float(plan.tp1_price))
+                    )
                     cand_sl: Optional[float] = None
-                    if bars_4h:
-                        _, h4, l4, _, _, close_dt4 = bars_4h[-1]
+                    if bars_4h and extending_past_tp1:
+                        _, _, _, _, _, close_dt4 = bars_4h[-1]
                         fresh_4h = close_dt4 is None or entry_dt is None or close_dt4 > entry_dt + timedelta(seconds=1)
                         if fresh_4h:
+                            recent_4h = bars_4h[-3:]
                             if plan.direction == "long":
-                                struct_ref = min(l4, ema20_1h) if ema20_1h is not None else l4
-                                cand_sl = round(struct_ref - 0.30 * atr_buf, 6)
+                                swing_low_4h = min(b[2] for b in recent_4h)
+                                struct_ref = min(swing_low_4h, ema20_4h) if ema20_4h is not None else swing_low_4h
+                                cand_sl = round(struct_ref - 0.60 * atr_4h_buf, 6)
                             else:
-                                struct_ref = max(h4, ema20_1h) if ema20_1h is not None else h4
-                                cand_sl = round(struct_ref + 0.30 * atr_buf, 6)
+                                swing_high_4h = max(b[1] for b in recent_4h)
+                                struct_ref = max(swing_high_4h, ema20_4h) if ema20_4h is not None else swing_high_4h
+                                cand_sl = round(struct_ref + 0.60 * atr_4h_buf, 6)
 
                     if plan.tp2_trailing_activated:
                         tp2_floor = round(float(plan.tp2_price) * (0.994 if plan.direction == "long" else 1.006), 6)
@@ -1146,11 +1162,20 @@ class PlaybookWatcher:
             if self._is_invalidated(plan, cur_px, bar_low, bar_high):
                 plan.status = "invalidated"
                 plan.status_reason = f"行情触及计划失效价 {plan.invalidation_price}，原情景作废"
-                # 若同标的已有健康的主力挂单或正在持仓，备选计划自然作废不打断主力单、不频繁触发全表重估
+                # 若同标的已有健康的主力挂单/持仓，或在 sniperMode 下同 scenario_group 仍有健康的另一轨 watching 计划（双轨 OCO），不提前触发全表重估
                 has_active_primary = any(
                     other.plan_id != plan.plan_id
                     and other.symbol == plan.symbol
-                    and other.status in {"order_resting", "in_position", "tp1_hit", "confirming"}
+                    and (
+                        other.status in {"order_resting", "in_position", "tp1_hit", "confirming"}
+                        or (
+                            sniper_mode
+                            and other.scenario_group == plan.scenario_group
+                            and other.status == "watching"
+                            and not self._is_invalidated(other, cur_px, bar_low, bar_high)
+                            and not self._is_cancelled_before_fill(other, cur_px, bar_low, bar_high)
+                        )
+                    )
                     for other in updated.action_plans
                 )
                 if not has_active_primary:
@@ -1168,7 +1193,16 @@ class PlaybookWatcher:
                 has_active_primary = any(
                     other.plan_id != plan.plan_id
                     and other.symbol == plan.symbol
-                    and other.status in {"order_resting", "in_position", "tp1_hit", "confirming"}
+                    and (
+                        other.status in {"order_resting", "in_position", "tp1_hit", "confirming"}
+                        or (
+                            sniper_mode
+                            and other.scenario_group == plan.scenario_group
+                            and other.status == "watching"
+                            and not self._is_invalidated(other, cur_px, bar_low, bar_high)
+                            and not self._is_cancelled_before_fill(other, cur_px, bar_low, bar_high)
+                        )
+                    )
                     for other in updated.action_plans
                 )
                 if not has_active_primary:
@@ -1706,32 +1740,7 @@ class PlaybookWatcher:
         if close_dt is not None and created_dt is not None and close_dt <= created_dt + timedelta(seconds=1):
             return False, ""
 
-        # 剩余空间与止损安全校验：已击穿止损、已飞离结构带追单、或剩余 TP1 空间不足时绝不盲目追单
-        mid_entry = (float(plan.entry_zone_low) + float(plan.entry_zone_high)) / 2.0
-        zone_width = max(0.0, float(plan.entry_zone_high) - float(plan.entry_zone_low))
-        max_chase_dist = max(zone_width * 1.1, c * 0.010)
-        if plan.direction == "short":
-            if c >= plan.stop_loss_price:
-                return False, ""
-            if c < float(plan.entry_zone_low) - max_chase_dist:
-                return False, ""
-            if plan.tp1_price is not None:
-                orig_tp1_dist = max(0.0, mid_entry - float(plan.tp1_price))
-                rem_tp1_dist = c - float(plan.tp1_price)
-                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.40, c * 0.006):
-                    return False, ""
-        else:
-            if c <= plan.stop_loss_price:
-                return False, ""
-            if c > float(plan.entry_zone_high) + max_chase_dist:
-                return False, ""
-            if plan.tp1_price is not None:
-                orig_tp1_dist = max(0.0, float(plan.tp1_price) - mid_entry)
-                rem_tp1_dist = float(plan.tp1_price) - c
-                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.40, c * 0.006):
-                    return False, ""
-
-        # 结构带刺入校验（留 0.2% 容差，消除差 $0.20 踏空的悬崖效应）
+        # 结构带刺入校验前移（留 0.2% 容差，消除差 $0.20 踏空的悬崖效应）
         zone_lo = float(plan.entry_zone_low) * 0.998
         zone_hi = float(plan.entry_zone_high) * 1.002
         touched_now = (h >= zone_lo and l <= zone_hi)
@@ -1742,14 +1751,66 @@ class PlaybookWatcher:
         total = h - l
         if total <= 1e-12:
             return False, ""
-        range_pct = total / c
+
+        # 基线 1H ATR（排除当前触发 K 线自身波动干扰；不足时回退或兜底 c * 0.005），全资产自适应波动率
+        atr_1h = (
+            _compute_atr_last(bars[:-1], 14)
+            or _compute_atr_last(bars, 14)
+            or (c * 0.005)
+        )
+
+        # 剩余空间与止损安全校验（ATR 归一化 + 解开 touched_now 与 chase_dist 死锁）：
+        # 当根刺入结构带（touched_now）允许更大拒绝收盘偏离；仅隔拍追单（touched_prev 且 not touched_now）严控距离
+        mid_entry = (float(plan.entry_zone_low) + float(plan.entry_zone_high)) / 2.0
+        zone_width = max(0.0, float(plan.entry_zone_high) - float(plan.entry_zone_low))
+        max_chase_dist = (
+            max(zone_width * 0.85, 1.25 * atr_1h)
+            if touched_now
+            else max(zone_width * 0.45, 0.55 * atr_1h)
+        )
+        if plan.direction == "short":
+            actual_sl_dist = float(plan.stop_loss_price) - c
+            if actual_sl_dist <= 0:
+                return False, ""
+            if c < float(plan.entry_zone_low) - max_chase_dist:
+                return False, ""
+            if plan.tp1_price is not None:
+                orig_tp1_dist = max(0.0, mid_entry - float(plan.tp1_price))
+                rem_tp1_dist = c - float(plan.tp1_price)
+                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.30, 0.50 * atr_1h):
+                    return False, ""
+                if (rem_tp1_dist / actual_sl_dist) < 0.55:
+                    return False, ""
+            if plan.tp2_price is not None:
+                rem_tp2_dist = c - float(plan.tp2_price)
+                if rem_tp2_dist <= 0 or (rem_tp2_dist / actual_sl_dist) < 1.50:
+                    return False, ""
+        else:
+            actual_sl_dist = c - float(plan.stop_loss_price)
+            if actual_sl_dist <= 0:
+                return False, ""
+            if c > float(plan.entry_zone_high) + max_chase_dist:
+                return False, ""
+            if plan.tp1_price is not None:
+                orig_tp1_dist = max(0.0, float(plan.tp1_price) - mid_entry)
+                rem_tp1_dist = float(plan.tp1_price) - c
+                if rem_tp1_dist <= 0 or rem_tp1_dist < max(orig_tp1_dist * 0.30, 0.50 * atr_1h):
+                    return False, ""
+                if (rem_tp1_dist / actual_sl_dist) < 0.55:
+                    return False, ""
+            if plan.tp2_price is not None:
+                rem_tp2_dist = float(plan.tp2_price) - c
+                if rem_tp2_dist <= 0 or (rem_tp2_dist / actual_sl_dist) < 1.50:
+                    return False, ""
 
         vol_window = [b[4] for b in bars[-21:-1] if b[4] > 0]
         vol_ma20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
         vol_ratio = (v / vol_ma20) if (vol_ma20 > 1e-12 and v > 0) else 1.0
         high_vol = vol_ratio >= 1.3
-        # 长影线有效振幅/量能底线：过滤横盘缩量小毛刺十字星（如 0.40x 缩量 + 0.65% 芝麻振幅）
-        valid_wick_impulse = (range_pct >= 0.012) or (range_pct >= 0.008 and vol_ratio >= 0.55)
+        # 统一有效动能底线（ATR 归一化，兼容黄金/BTC/ETH 等不同波动率资产）：拒绝缩量弱波动假信号
+        valid_bar_impulse = (total >= 0.75 * atr_1h) and (vol_ratio >= 0.90)
+        if not valid_bar_impulse:
+            return False, ""
 
         body = abs(c - o)
         upper_wick = h - max(o, c)
@@ -1766,9 +1827,10 @@ class PlaybookWatcher:
         if plan.direction == "short":
             if (
                 touched_now
-                and valid_wick_impulse
                 and upper_ratio >= wick_thresh
                 and upper_wick >= body * wick_to_body_min
+                and upper_wick >= lower_wick * 1.6
+                and not (vol_ratio < 1.15 and c > o)
                 and c <= zone_hi
             ):
                 pattern_tag = "放量长上影滞涨" if high_vol else "长上影滞涨"
@@ -1783,9 +1845,10 @@ class PlaybookWatcher:
         else:
             if (
                 touched_now
-                and valid_wick_impulse
                 and lower_ratio >= wick_thresh
                 and lower_wick >= body * wick_to_body_min
+                and lower_wick >= upper_wick * 1.6
+                and not (vol_ratio < 1.15 and c < o)
                 and c >= zone_lo
             ):
                 pattern_tag = "放量长下影企稳" if high_vol else "长下影企稳"
@@ -1825,31 +1888,57 @@ class PlaybookWatcher:
         total = h - l
         if total <= 1e-12:
             return False, ""
+        atr_1h = (
+            _compute_atr_last(bars[:-1], 14)
+            or _compute_atr_last(bars, 14)
+            or (c * 0.005)
+        )
+        if total < 0.70 * atr_1h:
+            return False, ""
         upper_ratio = (h - max(o, c)) / total
         lower_ratio = (min(o, c) - l) / total
 
         vol_window = [b[4] for b in bars[-21:-1] if b[4] > 0]
         vol_ma20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
         vol_ratio = (v / vol_ma20) if (vol_ma20 > 1e-12 and v > 0) else 1.0
+        if vol_ma20 > 1e-12 and vol_ratio < 1.10:
+            return False, ""
+
+        zone_width = max(0.0, float(plan.entry_zone_high) - float(plan.entry_zone_low))
+        max_brk_chase = max(zone_width * 1.5, 2.0 * atr_1h)
 
         if plan.trigger_type == "breakout_above":
+            actual_sl_dist = c - float(plan.stop_loss_price)
+            if actual_sl_dist <= 0:
+                return False, ""
+            if c > float(plan.entry_zone_high) + max_brk_chase:
+                return False, ""
+            if plan.tp1_price is not None and c >= float(plan.tp1_price):
+                return False, ""
+            if plan.tp2_price is not None and (float(plan.tp2_price) - c) / actual_sl_dist < 1.40:
+                return False, ""
             if (
                 c >= float(plan.entry_zone_low)
                 and c > o
                 and upper_ratio < 0.40
-                and c > plan.stop_loss_price
-                and (plan.tp1_price is None or c < plan.tp1_price)
             ):
                 return True, f"1H 实体收盘上破确认（close={c:.2f}, vol={vol_ratio:.2f}x）"
             return False, ""
 
         if plan.trigger_type == "breakdown_below":
+            actual_sl_dist = float(plan.stop_loss_price) - c
+            if actual_sl_dist <= 0:
+                return False, ""
+            if c < float(plan.entry_zone_low) - max_brk_chase:
+                return False, ""
+            if plan.tp1_price is not None and c <= float(plan.tp1_price):
+                return False, ""
+            if plan.tp2_price is not None and (c - float(plan.tp2_price)) / actual_sl_dist < 1.40:
+                return False, ""
             if (
                 c <= float(plan.entry_zone_high)
                 and c < o
                 and lower_ratio < 0.40
-                and c < plan.stop_loss_price
-                and (plan.tp1_price is None or c > plan.tp1_price)
             ):
                 return True, f"1H 实体收盘下破确认（close={c:.2f}, vol={vol_ratio:.2f}x）"
             return False, ""

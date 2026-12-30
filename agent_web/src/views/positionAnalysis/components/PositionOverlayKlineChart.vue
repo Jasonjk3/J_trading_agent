@@ -299,7 +299,12 @@ function renderChart() {
   chart.setOption(
     {
       animation: false,
-      tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+      tooltip: {
+        trigger: 'axis',
+        confine: true,
+        axisPointer: { type: 'cross' },
+        extraCssText: 'max-width: 300px; white-space: normal !important; word-break: break-word;',
+      },
       axisPointer: { link: [{ xAxisIndex: 'all' }] },
       grid: [
         { left: 10, right: 74, top: 14, height: '65%' },

@@ -7,7 +7,7 @@ K线数据获取器
 import asyncio
 from decimal import Decimal
 from datetime import datetime, timedelta
-from typing import Iterable, List, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Iterable, List, Dict, Optional, Sequence, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from models.inner_models.backtest_model import HistoricalKlineModel
@@ -102,6 +102,38 @@ class KlineFetcher:
         if value.tzinfo is not None:
             return value.astimezone().replace(tzinfo=None)
         return value
+
+    @staticmethod
+    def _parse_okx_kline_volumes(
+        okx_symbol: str,
+        kline: Sequence[Any],
+    ) -> Tuple[Decimal, Optional[Decimal]]:
+        """解析 OKX V5 K 线成交量与成交额（区分 SPOT 与 -SWAP 列定义）。
+
+        OKX 返回列: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
+        - -SWAP: vol 为合约张数，volCcy 为标的币数（如 XAU），volCcyQuote 为 USDT 成交额；
+        - SPOT:  vol 为标的币数，volCcy/volCcyQuote 为计价币（USDT）成交额。
+        """
+        is_swap = str(okx_symbol or "").strip().upper().endswith("-SWAP")
+        has_col6 = len(kline) > 6 and kline[6] not in (None, "")
+        has_col7 = len(kline) > 7 and kline[7] not in (None, "")
+        if is_swap:
+            volume = Decimal(str(kline[6])) if has_col6 else Decimal(str(kline[5]))
+            if has_col7:
+                quote_volume: Optional[Decimal] = Decimal(str(kline[7]))
+            elif has_col6:
+                quote_volume = volume * Decimal(str(kline[4]))
+            else:
+                quote_volume = None
+            return volume, quote_volume
+        volume = Decimal(str(kline[5]))
+        if has_col7:
+            quote_volume = Decimal(str(kline[7]))
+        elif has_col6:
+            quote_volume = Decimal(str(kline[6]))
+        else:
+            quote_volume = None
+        return volume, quote_volume
 
     def _plan_missing_gap_segments(
         self,
@@ -366,9 +398,15 @@ class KlineFetcher:
 
                 batch_oldest_ts = min(int(k[0]) for k in klines)
                 for kline in klines:
+                    # OKX 9列返回中 kline[8] == "0" 表示尚未收盘的实时 K 线，严禁写入历史库造成低成交量脏快照
+                    if len(kline) > 8 and str(kline[8]).strip() == "0":
+                        continue
                     ts = datetime.fromtimestamp(int(kline[0]) / 1000)
                     if ts < norm_start or ts > norm_end:
                         continue
+                    parsed_vol, parsed_quote_vol = self._parse_okx_kline_volumes(
+                        okx_symbol, kline
+                    )
                     dedup_by_ts[ts] = {
                         'exchange': self.exchange,
                         'symbol': db_symbol,
@@ -378,8 +416,8 @@ class KlineFetcher:
                         'high_price': Decimal(kline[2]),
                         'low_price': Decimal(kline[3]),
                         'close_price': Decimal(kline[4]),
-                        'volume': Decimal(kline[5]),
-                        'quote_volume': Decimal(kline[6]) if len(kline) > 6 else None,
+                        'volume': parsed_vol,
+                        'quote_volume': parsed_quote_vol,
                     }
 
                 if batch_oldest_ts <= start_ms:

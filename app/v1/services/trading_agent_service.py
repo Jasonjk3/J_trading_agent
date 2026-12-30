@@ -318,11 +318,14 @@ class TradingAgentService:
         session: AsyncSession,
         agent_id: str,
         user_id: str,
-        close_positions: bool = False
+        close_positions: bool = False,
+        cancel_pending_orders: bool = True,
     ) -> Tuple[bool, str]:
         """
         停止交易 Agent。
-        当 close_positions=True 时，无论调度器是否在运行，均直接执行撤单与合约全平，并如实汇报平仓结果。
+        - close_positions=True：无论调度器是否在运行，均直接执行撤单与合约全平，并如实汇报平仓结果。
+        - close_positions=False 且 cancel_pending_orders=True：仅自动撤销本 Agent 托管的在途普通入场挂单，
+          不动持仓、不动止盈止损保护单（algo）、不动其他 Agent 或手动挂单；撤单失败不阻塞停止状态更新。
         """
         agent = await get_trading_agent_by_id_and_user(session, agent_id, user_id)
         if not agent:
@@ -339,6 +342,8 @@ class TradingAgentService:
 
         close_errors: List[str] = []
         closed_any = False
+        cancelled_entry_orders: List[Dict[str, Any]] = []
+        cancel_entry_errors: List[str] = []
         if close_positions:
             if not agent.exchange_account_id:
                 close_errors.append("Agent 未绑定交易所账户，无法平仓")
@@ -365,6 +370,19 @@ class TradingAgentService:
                 except Exception as exc:
                     close_errors.append(f"平仓初始化失败: {exc}")
                     logger.error(f"Agent {agent_id} 平仓失败: {exc}")
+        elif cancel_pending_orders and agent.exchange_account_id:
+            try:
+                from app.v1.services.live_trading_executor import create_live_executor
+                executor = await create_live_executor(session, agent)
+                cfg = agent.strategy_config or {}
+                symbols = list(cfg.get("symbols") or [])
+                if hasattr(executor, "cancel_agent_entry_pending_orders"):
+                    cancelled_entry_orders, cancel_entry_errors = await executor.cancel_agent_entry_pending_orders(
+                        session, symbols=symbols
+                    )
+            except Exception as exc:
+                cancel_entry_errors.append(f"在途挂单撤销初始化失败: {exc}")
+                logger.warning(f"Agent {agent_id} 停止时撤销在途入场挂单异常: {exc}")
 
         await update_trading_agent_status(
             session=session,
@@ -385,16 +403,29 @@ class TradingAgentService:
             logger.error(f"停止交易 Agent {agent_id} 但平仓存在失败: {err_msg}")
             return False, f"Agent 已停止，但平仓未完全成功，请立即在交易所核查: {err_msg}"
 
-        reason_suffix = " (已撤单并平仓)" if close_positions else ""
+        reason_parts: List[str] = []
+        if close_positions:
+            reason_parts.append("已撤单并平仓")
+        else:
+            if cancelled_entry_orders:
+                reason_parts.append(f"已自动撤销 {len(cancelled_entry_orders)} 笔在途入场挂单")
+            if cancel_entry_errors:
+                reason_parts.append(f"在途挂单撤销存在异常，请在交易所核查: {'; '.join(cancel_entry_errors)}")
+        reason_suffix = f" ({'；'.join(reason_parts)})" if reason_parts else ""
         await create_agent_operation(
             session=session,
             agent_id=agent_id,
             operation_type=OperationType.OTHER,
             reason=f"Agent 停止{reason_suffix}",
             result=OperationResult.SUCCESS,
+            error_message="; ".join(cancel_entry_errors) if cancel_entry_errors else None,
         )
 
-        logger.info(f"停止交易 Agent: {agent_id}, close_positions={close_positions}, closed_any={closed_any}")
+        logger.info(
+            f"停止交易 Agent: {agent_id}, close_positions={close_positions}, "
+            f"closed_any={closed_any}, cancelled_entry={len(cancelled_entry_orders)}, "
+            f"cancel_entry_errors={len(cancel_entry_errors)}"
+        )
         return True, f"Agent 已停止{reason_suffix}"
     
     async def update_strategy_config(

@@ -208,12 +208,15 @@
             </div>
           </div>
 
-          <!-- 运行中状态 - 显示进度条 -->
+          <!-- 运行中状态 - 显示真实进度条 -->
           <div v-else-if="item.status === 'running'" class="card-progress">
             <div class="progress-bar">
-              <div class="progress-fill" :style="{ width: '60%' }"></div>
+              <div class="progress-fill" :style="{ width: `${getItemProgress(item)}%` }"></div>
             </div>
-            <span class="progress-text">回测进行中...</span>
+            <div class="progress-meta">
+              <span class="progress-text">{{ getItemProgressText(item) }}</span>
+              <span class="progress-pct">{{ getItemProgress(item) }}%</span>
+            </div>
           </div>
 
           <!-- 等待中状态 -->
@@ -256,7 +259,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Search, Calendar, Coin, TrendCharts, WarningFilled } from '@element-plus/icons-vue'
@@ -268,6 +271,10 @@ const loading = ref(false)
 const batchDeleting = ref(false)
 const list = ref<BacktestListItem[]>([])
 const selectedIds = ref<string[]>([])
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollingInFlight = false
+let isUnmounted = false
+const LIST_POLL_INTERVAL_MS = 4000
 
 const filters = reactive({
   status: '' as BacktestStatus | '',
@@ -317,15 +324,46 @@ watch([() => filters.status, () => filters.keyword], () => {
   selectedIds.value = []
 })
 
-async function fetchList() {
-  loading.value = true
+function clearPollTimer() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function hasActiveBacktests(): boolean {
+  return list.value.some(
+    item => (item.status === 'running' || item.status === 'pending') && item.workerAlive !== false
+  )
+}
+
+function scheduleNextPoll() {
+  clearPollTimer()
+  if (isUnmounted || !hasActiveBacktests()) return
+  pollTimer = setTimeout(() => {
+    void fetchList(true)
+  }, LIST_POLL_INTERVAL_MS)
+}
+
+async function fetchList(silent = false) {
+  if (silent && pollingInFlight) return
+  pollingInFlight = true
+  if (!silent) {
+    loading.value = true
+  }
   try {
     const res = await backtestApi.getList()
-    list.value = res.list
+    if (!isUnmounted) {
+      list.value = res.list
+    }
   } catch (error) {
     console.error('Failed to fetch backtest list:', error)
   } finally {
-    loading.value = false
+    pollingInFlight = false
+    if (!silent) {
+      loading.value = false
+    }
+    scheduleNextPoll()
   }
 }
 
@@ -468,6 +506,38 @@ function formatPercent(value?: number) {
   return `${sign}${value.toFixed(2)}%`
 }
 
+function getItemProgress(item: BacktestListItem): number {
+  let pct = 0
+  if (item.totalSteps && item.totalSteps > 0 && item.currentStep != null) {
+    pct = Math.floor((item.currentStep / item.totalSteps) * 100)
+  } else if (typeof item.progress === 'number' && Number.isFinite(item.progress)) {
+    pct = Math.floor(item.progress)
+  }
+  return Math.max(0, Math.min(100, pct))
+}
+
+function formatSimShortTime(raw?: string | null): string {
+  if (!raw) return ''
+  const normalized = raw.replace('T', ' ')
+  const match = normalized.match(/\d{4}-(\d{2})-(\d{2})\s+(\d{2}:\d{2})/)
+  if (match) {
+    return `${match[1]}/${match[2]} ${match[3]}`
+  }
+  return normalized.slice(5, 16)
+}
+
+function getItemProgressText(item: BacktestListItem): string {
+  if (isOrphanedItem(item)) {
+    return '已中断（可点恢复续跑）'
+  }
+  if (item.totalSteps && item.totalSteps > 0) {
+    const stepText = `步进 ${item.currentStep ?? 0}/${item.totalSteps}`
+    const simTime = formatSimShortTime(item.currentTime)
+    return simTime ? `${stepText} · ${simTime}` : stepText
+  }
+  return '回测进行中...'
+}
+
 function getReturnClass(value?: number) {
   if (value === undefined) return ''
   return value >= 0 ? 'stat-value--profit' : 'stat-value--loss'
@@ -475,6 +545,11 @@ function getReturnClass(value?: number) {
 
 onMounted(() => {
   fetchList()
+})
+
+onUnmounted(() => {
+  isUnmounted = true
+  clearPollTimer()
 })
 </script>
 
@@ -856,15 +931,32 @@ onMounted(() => {
 
 .progress-fill {
   height: 100%;
-  background: var(--gradient-primary);
+  background: var(--color-primary, #141416);
   border-radius: 2px;
   transition: width 0.3s ease;
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-text {
   font-size: 12px;
   color: var(--color-text-muted);
-  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.progress-pct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  flex-shrink: 0;
 }
 
 /* 等待中状态 */

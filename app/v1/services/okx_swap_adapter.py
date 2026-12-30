@@ -769,7 +769,8 @@ class OkxSwapAdapter:
         leverage: Decimal,
         margin_mode: str = "isolated",
         position_side: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
+        """确保目标合约杠杆与期望一致；返回本次是否实际向交易所发起了杠杆变更。"""
         inst_id = to_okx_swap_inst_id(symbol)
         mgn_mode = "cross" if str(margin_mode).lower() == "cross" else "isolated"
         pos_mode = await self.get_position_mode()
@@ -793,7 +794,7 @@ class OkxSwapAdapter:
 
         cache_key = (inst_id, mgn_mode, pos_side_param)
         if self._leverage_cache.get(cache_key) == lever_str:
-            return
+            return False
 
         await self.api.set_leverage(
             inst_id=inst_id,
@@ -802,6 +803,7 @@ class OkxSwapAdapter:
             pos_side=pos_side_param,
         )
         self._leverage_cache[cache_key] = lever_str
+        return True
 
     async def place_swap_order(
         self,

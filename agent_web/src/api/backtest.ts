@@ -488,6 +488,10 @@ export interface BacktestListItem {
   id: string
   name: string
   status: BacktestStatus
+  progress?: number
+  currentStep?: number | null
+  totalSteps?: number | null
+  currentTime?: string | null
   workerAlive?: boolean
   agentId: string
   agentName?: string

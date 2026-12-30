@@ -233,10 +233,12 @@ function renderChart() {
     animation: false,
     tooltip: {
       trigger: 'axis',
+      confine: true,
       axisPointer: { type: 'cross' },
       backgroundColor: '#FFFFFF',
       borderColor: '#E2E8F0',
       borderWidth: 1,
+      extraCssText: 'max-width: 300px; white-space: normal !important; word-break: break-word;',
       textStyle: { color: '#0F172A', fontSize: 12 },
     },
     grid: [

@@ -47,6 +47,7 @@ from trader.playbook.sniper_sizing import (
     count_consecutive_losses_from_history,
     evaluate_sniper_3d_sizing,
     infer_1d_macro_trend,
+    resolve_effective_style_loss_cap_pct,
 )
 from trader.risk_kernel import HardRiskPolicy
 
@@ -757,7 +758,7 @@ class PlaybookCIOAgent:
                 "1. 只做 4H/1D 级别大结构波段（目标自然赔率 >= 2.0R~3.0R，主流币常见 4%~8%+ 波段空间）。若当前仅在 1H 无序中轴震荡，必须输出 `action_plans: []`，只挂 0-2 条 4H 关键位 `wakeup_triggers` 等待，绝不强行开碎单！\n"
                 f"2. 【纯 AI 自主决策 × 纯物理资金底线（当前策略：{active_style_desc}）】\n"
                 "   - **交易判断权 100% 归你**：方向、是否博弈逆势大底/大顶、区间双边 OCO、以及具体的入场/止损/TP1/TP2 价位完全由你结合 1D/4H 结构、量能、衍生品拥挤度与消息面自主决定，引擎**不会**用滞后均线强行删单或擅自改写你的止盈止损结构位。\n"
-                "   - **引擎只负责 4 条纯物理资金底线**：① 按你诚实声明的 `trend_alignment`（A级 `with_macro` 满档 / B级 `range_boundary` 中档 / C级 `counter_macro` 下沿）与资金阶段自动映射账户实际杠杆与安全逐仓倍数；② 单笔最大亏损硬封顶（保守≤3% / 平衡≤6% / 激进≤10%，超限时优先柔降杠杆而不否决你的方向）；③ 高倍杠杆（≥10x）防爆仓止损校验（确保止损严格位于预估逐仓强平线内侧 80%）；④ 总回撤硬熔断保护。\n"
+                "   - **引擎只负责 4 条纯物理资金底线**：① 按你诚实声明的 `trend_alignment`（A级 `with_macro` 满档 / B级 `range_boundary` 中档 / C级 `counter_macro` 下沿）与资金阶段自动映射账户实际杠杆与安全逐仓倍数；② 单笔最大亏损硬封顶（保守≤3% / 平衡≤5% / 激进≤10%，超限时优先柔降杠杆而不否决你的方向）；③ 高倍杠杆（≥10x）防爆仓止损校验（确保止损严格位于预估逐仓强平线内侧 80%）；④ 总回撤硬熔断保护。\n"
                 "   - **实战建议（软参考）**：顺大势主浪胜率通常高于逆势接飞刀，仅当出现清晰大周期强支撑/阻力、放量插针或底/顶背离共振时再轻仓博弈逆势 C 级单；高倍杠杆下请精准锚定有效结构止损、避开整百整数插针位，避免给出无意义的 4%~5% 过宽止损。\n"
                 "2.5 【反死多 / 死空锚定、防衰竭末端追单与逻辑自洽自检铁律】\n"
                 "   - **切勿迷信滞后均线排列**：急跌 V 反或急涨破位初期，`ema_alignment` 会滞后保持旧方向。每次决策前**必须**核对 `4h.momentum_structure`（`bullish_reclaim` / `bearish_breakdown` / `rebound_above_ema20` / `pullback_below_ema20`）、`price_vs_ema20_pct`、`price_vs_ema50_pct`、`change_6_bars_pct` 以及 `4h/1h.recent_3_candles`（最近 3 根 K 线量价形态序列）：若 4H 出现 `bullish_reclaim`（现价强势站回 EMA20 与 EMA50 上方且近 6 根大涨），即便 1D `ema_alignment` 仍为 `bearish_bias`，也必须正视逼空反转风险，严禁惯性机械做空；反之 `bearish_breakdown` 时严禁机械抄底。\n"
@@ -765,8 +766,9 @@ class PlaybookCIOAgent:
                 "   - **同向连损必须清零旧偏见**：若 `recent_performance_feedback.same_direction_consecutive_losses.count >= 2` 或出现 `bias_reset_warning`，说明原方向判断已被市场连续证伪（例如空单止损价节节抬高），必须彻底放弃旧方向执念，优先空仓观望或基于最新 4H 结构重新独立判断。\n"
                 "   - **强制逻辑自洽**：**严禁**在 `summary`/`report_md` 中写出“原空头/多头结构已被突破失效”的同时，又在 `action_plans` 里继续挂原方向的摸顶空单或抄底多单！若原结构已失效，必须撤退观望（`action_plans: []`）或顺新结构切换方向。\n"
                 "3. 【0-Token 三类物理触发武器（按结构自主选用）与未成交作废价】\n"
-                "   - **`zone_rejection`（常规 4H 反抽/回踩推荐主力）**：你只需画出 4H/1H 结构带 `[entry_zone_low, entry_zone_high]`，本地哨兵在 **1H 收盘零 Token 校验右侧确认形态**（做空需刺入阻力带后收出长上影滞涨或阴线反包；做多需刺入支撑带后收出长下影企稳或阳线反包；放量自动降低形态门槛）后立即市价进场——**彻底避免盲接光头大阳/大阴飞刀，且自带区间容差避免差 0.2 U 踏空！**\n"
-                "   - **`breakout_above` / `breakdown_below`（强单边不回踩启动浪专用）**：当 4H 刚启动强单边（如 `bullish_reclaim` 放量阳包阴或瀑布破位）不给深回踩时，可选用突破触发——本地哨兵会等待 **1H 实体收盘站稳突破位且非长影假突破**后立即右侧切入，避免执着等 61.8% 深回撤连续踏空；\n"
+                "   - **`zone_rejection`（常规 4H 反抽/回踩推荐主力）**：你只需画出 4H/1H 结构带 `[entry_zone_low, entry_zone_high]`，本地哨兵在 **1H 收盘零 Token 校验右侧确认形态**（做空需刺入阻力带后收出净长上影滞涨或阴线反包；做多需刺入支撑带后收出净长下影企稳或阳线反包；自动剔除对称十字陀螺与缩量反向假针）后立即市价进场——**彻底避免盲接光头大阳/大阴飞刀，且自带区间容差避免差 0.2 U 踏空！**\n"
+                "   - **`breakout_above` / `breakdown_below`（强单边不回踩启动浪专用）**：当 4H 刚启动强单边（如 `bullish_reclaim`、`bearish_breakdown` 放量突破/破位）不给深回踩时，可选用突破触发——本地哨兵会等待 **1H 放量实体收盘站稳突破位、非长影假突破、且实际盈亏比达标（不追暴涨暴跌后的尾浪）**后立即右侧切入；\n"
+                "   - **强单边双轨 OCO 推荐配置**：当 4H 明确处于强单边启动/延续（或刚因 `cancel_if_price` 踏空一次后行情继续单边推进）时，**强烈推荐在同 `scenario_group` 下并行配置 2 条互斥（OCO）计划**：① A 轨 `zone_rejection` 守 4H/1H 浅回抽结构带右侧确认；② B 轨 `breakout_above`（顺多）或 `breakdown_below`（顺空）锚定当前盘整箱体上/下沿或前高/前低破位口等待 1H 放量实体接力——任一轨成交引擎会自动作废另一轨，彻底避免单边主浪连续踏空、反复重规划刷版！\n"
                 "   - **`pullback_zone`（纯左侧 Maker 限价裸挂）**：计划制定后**立即**按入场区间中值在交易所挂出 Maker 限价单（支持震荡区间同 `scenario_group` 双向 OCO 互斥挂单），仅建议用于极端大周期铁底/铁顶插针博弈或极清晰震荡箱体边界；若希望保留上一版未成交的 `order_resting` 挂单，必须在 `action_plans` 中保留该挂单条目（零撤单续存排队优先权）；仅当要撤销在途挂单并空仓观望时才输出 `action_plans: []`；\n"
                 "   - `tp1_price` 建议锚定第一道 4H 结构支撑/阻力（通常 `1.0R ~ 1.5R`）用于锁盈移保本，把大波段空间留给尾仓 `tp2_price`（引擎会原样尊重你的 TP1 与减仓比例；TP1 成交后尾仓自动开启 0-Token **4H 结构移动止损 + TP2 利润地板动态延展**，因此 `tp2_price` 是保底里程碑而非利润天花板）；\n"
                 "   - 强烈建议填写 `cancel_if_price`（未成交作废价）：例如挂空单等反弹至 1535，若价格未反弹就直接跌到 1450，则提前自动撤单作废，防止跌透后反抽时再盲目接单；注意 `cancel_if_price` 必须距现价至少 `>= 1.5 × 1H ATR`（锚定下一级 4H 关键结构），严禁在瀑布单边行情中贴着现价反复设过近的作废价或与 `cancel_if_price` 重叠的同向 `replan` 哨兵引发重复撤挂刷版；若刚触发 `cancel_if_price` 撤单重估且行情已延续破位，应随新结构同步调整入场区，严禁原地保留同入场价仅下移/上移作废价造成反复撤挂；\n"
@@ -2113,17 +2115,22 @@ class PlaybookCIOAgent:
                                 or (direction == "short" and invalidation > stop_loss)
                             ):
                                 invalidation = stop_loss
-                    # 风格单笔最大亏损软封顶（保守≤6% / 平衡≤12% / 激进≤18%）：优先在区间下沿内柔降杠杆，若仍超限再收紧止损
-                    max_loss_pct = STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(active_trading_style or "")
+                    # 风格单笔最大亏损软封顶（按 m_trend × m_capital 同步缩放）：优先在区间下沿内柔降杠杆，若仍超限再收紧止损
+                    max_loss_pct = resolve_effective_style_loss_cap_pct(active_trading_style, applied_mult_val)
                     if max_loss_pct is not None and mid_entry > 0 and sl_dist_s > 0:
                         sl_dist_pct_cur = sl_dist_s / mid_entry
                         implied_loss_pct = target_eff_lev_val * sl_dist_pct_cur * 100.0
                         if implied_loss_pct > max_loss_pct:
-                            band_floor = (
-                                0.25
-                                if active_trading_style == "conservative"
-                                else (0.5 if active_trading_style == "balanced" else min(5.0, max_lev))
-                            )
+                            if active_trading_style == "conservative":
+                                band_floor = 0.25
+                            elif active_trading_style == "balanced":
+                                band_floor = (
+                                    0.25
+                                    if (applied_mult_val is not None and applied_mult_val < 0.75)
+                                    else 0.5
+                                )
+                            else:
+                                band_floor = min(5.0, max_lev)
                             flex_eff = round(max(band_floor, max_loss_pct / (sl_dist_pct_cur * 100.0)), 2)
                             old_eff_lev = target_eff_lev_val
                             target_eff_lev_val = min(target_eff_lev_val, flex_eff)

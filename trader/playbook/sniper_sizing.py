@@ -31,10 +31,27 @@ STYLE_EFFECTIVE_LEVERAGE_BANDS: Dict[str, Tuple[float, Optional[float], str]] = 
 # 四档交易风格 -> 单笔止损最大亏损百分比软上限（超出时自动在风格区间内降杠杆/收紧止损，避免宽止损一单亏 12%~40%+ 导致盈亏仓位不对称）
 STYLE_MAX_SINGLE_TRADE_LOSS_PCT: Dict[str, Optional[float]] = {
     "conservative": 3.0,
-    "balanced": 6.0,
+    "balanced": 5.0,
     "aggressive": 10.0,
     "ultra_aggressive": None,
 }
+
+
+def resolve_effective_style_loss_cap_pct(
+    trading_style: Optional[str],
+    applied_risk_multiplier: Optional[float] = None,
+) -> Optional[float]:
+    """将交易风格的单笔最大亏损软上限按三维共振/资金姿态系数（m_trend × m_capital）同步缩放。"""
+    style = str(trading_style or "").strip().lower()
+    base_cap = STYLE_MAX_SINGLE_TRADE_LOSS_PCT.get(style)
+    if base_cap is None:
+        return None
+    if applied_risk_multiplier is not None:
+        mult = max(0.25, min(1.0, float(applied_risk_multiplier)))
+    else:
+        mult = 1.0
+    min_floor = 1.0 if style == "conservative" else (1.5 if style == "balanced" else 3.0)
+    return round(max(min_floor, min(base_cap, base_cap * mult)), 2)
 
 # 四档交易风格 -> 推荐硬回撤熔断百分比（防止第一笔正常止损就永久锁死账户）
 STYLE_RECOMMENDED_MAX_DRAWDOWN_PCT: Dict[str, float] = {

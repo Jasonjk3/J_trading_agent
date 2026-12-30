@@ -1258,6 +1258,7 @@ function renderChart() {
       animation: false,
       tooltip: {
         trigger: 'axis',
+        confine: true,
         axisPointer: {
           type: 'cross',
           lineStyle: { color: '#94A3B8', width: 1, type: 'dashed' },
@@ -1265,6 +1266,7 @@ function renderChart() {
         },
         backgroundColor: 'rgba(15, 23, 42, 0.92)',
         borderColor: 'rgba(148, 163, 184, 0.25)',
+        extraCssText: 'max-width: 300px; white-space: normal !important; word-break: break-word;',
         textStyle: { color: '#F8FAFC', fontSize: 11.5 },
         formatter(params: any) {
           const items = Array.isArray(params) ? params : [params]

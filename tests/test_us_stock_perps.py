@@ -187,3 +187,110 @@ def test_manual_trading_search_instruments_stock_perps(monkeypatch):
     # 按“美股”关键词搜索
     stock_rows = asyncio.run(svc.search_instruments(None, "u1", "a1", "SWAP", keyword="美股"))
     assert {r["instId"] for r in stock_rows} == {"AAPL-USDT-SWAP", "NVDA-USDT-SWAP", "AAOI-USDT-SWAP"}
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("XAU", "XAU-USDT-SWAP"),
+        ("xauusdt", "XAU-USDT-SWAP"),
+        ("XAUUSDT", "XAU-USDT-SWAP"),
+        ("XAU-USDT", "XAU-USDT-SWAP"),
+        ("xau/usdt", "XAU-USDT-SWAP"),
+        ("XAU-USDT-SWAP", "XAU-USDT-SWAP"),
+        ("XAGUSDT", "XAG-USDT-SWAP"),
+        ("CLUSDT", "CL-USDT-SWAP"),
+        # 现货代币与非 USDT 计价必须保持原路由，绝不误映射为不存在的 SWAP
+        ("XAUTUSDT", "XAUT-USDT"),
+        ("PAXGUSDT", "PAXG-USDT"),
+        ("XAU-USDC", "XAU-USDC"),
+    ],
+)
+def test_commodity_symbol_routes_to_swap(raw, expected):
+    assert normalize_okx_symbol(raw) == expected
+
+
+def test_deep_research_routes_commodities_to_swap():
+    assert normalize_research_symbol("XAUUSDT") == ("XAU-USDT-SWAP", "SWAP", "XAU")
+    assert normalize_research_symbol("XAU-USDT") == ("XAU-USDT-SWAP", "SWAP", "XAU")
+    assert normalize_research_symbol("XAGUSDT") == ("XAG-USDT-SWAP", "SWAP", "XAG")
+    assert normalize_research_symbol("XAUTUSDT") == ("XAUT-USDT", "SPOT", "XAUT")
+
+
+def test_market_service_lists_and_searches_commodity_perps(monkeypatch):
+    from app.v1.services import market_service as ms
+
+    class _CommodityFakeApi:
+        async def get_instruments(self, inst_type):
+            assert inst_type == "SWAP"
+            return [
+                {"instId": "BTC-USDT-SWAP", "instCategory": "1", "state": "live"},
+                {"instId": "AAPL-USDT-SWAP", "instCategory": "3", "state": "live", "lever": "20"},
+                {"instId": "XAG-USDT-SWAP", "instCategory": "4", "state": "live", "lever": "100"},
+                {"instId": "XAU-USDT-SWAP", "instCategory": "4", "state": "live", "lever": "100", "lotSz": "1", "minSz": "1"},
+            ]
+
+        async def get_supported_symbols(self):
+            return [{"instId": "BTC-USDT", "baseCcy": "BTC", "quoteCcy": "USDT"}]
+
+    class _CommodityFakeMarket:
+        def __init__(self):
+            self.api = _CommodityFakeApi()
+
+        async def get_supported_symbols(self):
+            return await self.api.get_supported_symbols()
+
+    monkeypatch.setattr(ms, "_STOCK_INSTRUMENTS_CACHE", (0.0, {}))
+    monkeypatch.setattr(ms, "_COMMODITY_INSTRUMENTS_CACHE", (0.0, {}))
+    svc = ms.MarketService()
+    svc._market_service = _CommodityFakeMarket()
+
+    # list_stock_perps 必须继续排除大宗商品永续
+    stock_items = asyncio.run(svc.list_stock_perps())
+    assert [i["symbol"] for i in stock_items] == ["AAPL-USDT-SWAP"]
+
+    comm_items = asyncio.run(svc.list_commodity_perps())
+    assert [i["symbol"] for i in comm_items] == ["XAU-USDT-SWAP", "XAG-USDT-SWAP"]
+    assert comm_items[0]["canonical"] == "XAUUSDT"
+    assert comm_items[0]["name"] == "黄金"
+    assert comm_items[0]["maxLeverage"] == "100"
+
+    by_code = asyncio.run(svc.search_symbols("XAU"))
+    assert [f["symbol"] for f in by_code] == ["XAU-USDT-SWAP"]
+    assert by_code[0]["assetClass"] == "commodity"
+    assert by_code[0]["instType"] == "SWAP"
+
+    by_cn = asyncio.run(svc.search_symbols("黄金"))
+    assert [f["symbol"] for f in by_cn] == ["XAU-USDT-SWAP"]
+
+
+def test_manual_trading_search_instruments_commodity_perps(monkeypatch):
+    from app.v1.services.manual_trading_service import ManualTradingService
+
+    class _MockClient:
+        async def get_instruments(self, inst_type):
+            return [
+                {"instId": "AAPL-USDT-SWAP", "instType": "SWAP", "instCategory": "3", "ctValCcy": "AAPL", "settleCcy": "USDT", "lever": "20", "state": "live"},
+                {"instId": "XAU-USDT-SWAP", "instType": "SWAP", "instCategory": "4", "ctValCcy": "XAU", "settleCcy": "USDT", "lever": "100", "state": "live"},
+                {"instId": "BTC-USDT-SWAP", "instType": "SWAP", "instCategory": "1", "ctValCcy": "BTC", "settleCcy": "USDT", "lever": "100", "state": "live"},
+            ]
+
+    svc = ManualTradingService()
+
+    async def _fake_get_account(session, user_id, account_id):
+        return object()
+
+    monkeypatch.setattr(svc, "_get_account", _fake_get_account)
+    monkeypatch.setattr(svc, "_build_okx_client", lambda account: _MockClient())
+
+    all_rows = asyncio.run(svc.search_instruments(None, "u1", "a1", "SWAP"))
+    assert [r["instId"] for r in all_rows] == [
+        "BTC-USDT-SWAP",
+        "XAU-USDT-SWAP",
+        "AAPL-USDT-SWAP",
+    ]
+    assert all_rows[1]["assetClass"] == "commodity"
+    assert all_rows[1]["name"] == "黄金"
+
+    cn_rows = asyncio.run(svc.search_instruments(None, "u1", "a1", "SWAP", keyword="黄金"))
+    assert [r["instId"] for r in cn_rows] == ["XAU-USDT-SWAP"]

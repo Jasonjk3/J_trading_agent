@@ -15,7 +15,7 @@ export interface TradingInstrumentItem {
   lotSz?: string
   minSz?: string
   state?: string
-  assetClass?: 'crypto' | 'us_stock'
+  assetClass?: 'crypto' | 'us_stock' | 'commodity'
   name?: string | null
   maxLeverage?: string | null
 }

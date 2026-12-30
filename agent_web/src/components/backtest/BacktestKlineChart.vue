@@ -1380,33 +1380,37 @@ function renderChart(options?: { zoomToFocus?: boolean }) {
             symbolKeepAspect: true,
             tooltip: {
               trigger: 'item',
+              confine: true,
               backgroundColor: '#FFFFFF',
               borderColor: '#CBD5E1',
               borderWidth: 1,
               borderRadius: 8,
               padding: [10, 12],
-              extraCssText: 'box-shadow: 0 10px 28px rgba(15,23,42,.14);',
+              extraCssText:
+                'max-width: 320px; white-space: normal !important; word-break: break-word; overflow-wrap: anywhere; box-shadow: 0 10px 28px rgba(15,23,42,.14);',
               textStyle: { color: '#0F172A', fontSize: 12 },
               formatter: (param: { data?: { trade?: BacktestTradeRecord } }) => {
                 const trade = param.data?.trade
                 if (!trade) return ''
-                const pnlText =
+                const qtyNum = Number(trade.quantity)
+                const formattedQty = Number.isFinite(qtyNum) ? Number(qtyNum.toFixed(6)) : trade.quantity
+                const pnlHtml =
                   trade.type === 'close'
-                    ? `<br/>盈亏: <b style="color:${trade.pnl >= 0 ? '#16A34A' : '#DC2626'}">${trade.pnl >= 0 ? '+' : ''}${trade.pnl.toFixed(2)} (${trade.pnlPercent >= 0 ? '+' : ''}${trade.pnlPercent.toFixed(2)}%)</b>`
+                    ? `<div>盈亏: <b style="color:${trade.pnl >= 0 ? '#16A34A' : '#DC2626'}">${trade.pnl >= 0 ? '+' : ''}${trade.pnl.toFixed(2)} (${trade.pnlPercent >= 0 ? '+' : ''}${trade.pnlPercent.toFixed(2)}%)</b></div>`
                     : ''
-                const reasonText = trade.reasoning
-                  ? `<br/>原因: ${escapeTooltipHtml(trade.reasoning)}`
+                const reasonHtml = trade.reasoning
+                  ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid #E2E8F0;color:#475569;line-height:1.45;white-space:normal;word-break:break-word;display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden;">原因: ${escapeTooltipHtml(trade.reasoning)}</div>`
                   : ''
                 return (
-                  [
-                    `<strong>实际成交：${tradeActionLabel(trade)}</strong>`,
-                    `时间: ${formatChartTime(trade.timestamp)}`,
-                    `价格: ${formatDynamicPrice(trade.price)}`,
-                    `数量: ${trade.quantity}`,
-                    `金额: ${trade.amount.toFixed(2)} USDT`,
-                  ].join('<br/>') +
-                  pnlText +
-                  reasonText
+                  `<div style="max-width:296px;white-space:normal;word-break:break-word;line-height:1.5;font-variant-numeric:tabular-nums;">` +
+                  `<div style="font-weight:700;margin-bottom:4px;">实际成交：${tradeActionLabel(trade)}</div>` +
+                  `<div>时间: ${formatChartTime(trade.timestamp)}</div>` +
+                  `<div>价格: ${formatDynamicPrice(trade.price)}</div>` +
+                  `<div>数量: ${formattedQty}</div>` +
+                  `<div>金额: ${trade.amount.toFixed(2)} USDT</div>` +
+                  pnlHtml +
+                  reasonHtml +
+                  `</div>`
                 )
               },
             },
@@ -1597,6 +1601,7 @@ function renderChart(options?: { zoomToFocus?: boolean }) {
       animation: false,
       tooltip: {
         trigger: 'axis',
+        confine: true,
         axisPointer: {
           type: 'cross',
           lineStyle: { color: '#94A3B8', width: 1, type: 'dashed' },
@@ -1607,6 +1612,7 @@ function renderChart(options?: { zoomToFocus?: boolean }) {
         borderWidth: 1,
         borderRadius: 8,
         padding: [8, 11],
+        extraCssText: 'max-width: 300px; white-space: normal !important; word-break: break-word;',
         textStyle: { color: '#F8FAFC', fontSize: 11.5 },
         formatter(params: any) {
           const items = Array.isArray(params) ? params : [params]

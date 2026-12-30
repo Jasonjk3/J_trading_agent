@@ -52,6 +52,24 @@ export const US_STOCK_PERPS: UsStockPerp[] = [
   { base: 'US100', name: '纳斯达克100指数', category: 'index' },
 ]
 
+export interface CommodityPerp {
+  base: string
+  name: string
+  category: 'commodity'
+}
+
+/** 热门大宗商品永续（与后端 lib/okx/stock_perps.py POPULAR_COMMODITY_PERPS 保持一致） */
+export const COMMODITY_PERPS: CommodityPerp[] = [
+  { base: 'XAU', name: '黄金', category: 'commodity' },
+  { base: 'XAG', name: '白银', category: 'commodity' },
+  { base: 'CL', name: 'WTI原油', category: 'commodity' },
+  { base: 'BZ', name: '布伦特原油', category: 'commodity' },
+  { base: 'NG', name: '天然气', category: 'commodity' },
+  { base: 'XPT', name: '铂金', category: 'commodity' },
+  { base: 'XPD', name: '钯金', category: 'commodity' },
+  { base: 'XCU', name: '铜', category: 'commodity' },
+]
+
 export interface SymbolOption {
   value: string
   label: string
@@ -69,15 +87,21 @@ export const STRATEGY_SYMBOL_GROUPS: SymbolOptionGroup[] = [
     options: CRYPTO_SYMBOLS.map((s) => ({ value: s, label: s })),
   },
   {
+    label: '大宗商品 USDT 永续',
+    options: COMMODITY_PERPS.map((s) => ({ value: `${s.base}USDT`, label: `${s.base}USDT · ${s.name}` })),
+  },
+  {
     label: '美股 USDT 永续',
     options: US_STOCK_PERPS.map((s) => ({ value: `${s.base}USDT`, label: `${s.base}USDT · ${s.name}` })),
   },
 ]
 
-/** OKX instId 形式（如 AAPL-USDT-SWAP） */
+/** OKX instId 形式（如 AAPL-USDT-SWAP / XAU-USDT-SWAP） */
 export const US_STOCK_SWAP_INST_IDS = US_STOCK_PERPS.map((s) => `${s.base}-USDT-SWAP`)
+export const COMMODITY_SWAP_INST_IDS = COMMODITY_PERPS.map((s) => `${s.base}-USDT-SWAP`)
 
 const US_STOCK_BASE_SET = new Set(US_STOCK_PERPS.map((s) => s.base))
+const COMMODITY_BASE_SET = new Set(COMMODITY_PERPS.map((s) => s.base))
 
 /** 粗略判断标的是否为热门美股永续（用于展示标签，后端以完整注册表为准） */
 export function isUsStockSymbol(symbol?: string | null): boolean {
@@ -85,4 +109,12 @@ export function isUsStockSymbol(symbol?: string | null): boolean {
   const raw = symbol.toUpperCase().replace(/-SWAP$/, '').replace(/[-/_]/g, '')
   const base = raw.endsWith('USDT') ? raw.slice(0, -4) : raw
   return US_STOCK_BASE_SET.has(base)
+}
+
+/** 粗略判断标的是否为热门大宗商品永续（用于展示标签，后端以完整注册表为准） */
+export function isCommoditySymbol(symbol?: string | null): boolean {
+  if (!symbol) return false
+  const raw = symbol.toUpperCase().replace(/-SWAP$/, '').replace(/[-/_]/g, '')
+  const base = raw.endsWith('USDT') ? raw.slice(0, -4) : raw
+  return COMMODITY_BASE_SET.has(base)
 }

@@ -1326,3 +1326,515 @@ def test_okx_native_split_tp1_tp2_placement_and_breakeven_reconcile():
         assert updated_plan.current_stop_loss == 1388.33
 
     asyncio.run(exercise())
+
+
+def test_ensure_leverage_returns_changed_flag():
+    """ensure_leverage 首次实际调用交易所时返回 True，命中缓存时返回 False。"""
+    from decimal import Decimal
+
+    from app.v1.services.okx_swap_adapter import OkxSwapAdapter, SwapInstrumentSpec
+
+    class StubLevApi:
+        def __init__(self):
+            self.calls = 0
+
+        async def set_leverage(self, **kwargs):
+            self.calls += 1
+            return {"sCode": "0"}
+
+    async def _run():
+        api = StubLevApi()
+        adapter = OkxSwapAdapter(api_key="k", secret_key="s", passphrase="p", api=api)
+        adapter._position_mode = "long_short_mode"
+        adapter._instrument_specs["ETH-USDT-SWAP"] = SwapInstrumentSpec(
+            inst_id="ETH-USDT-SWAP",
+            base_ccy="ETH",
+            quote_ccy="USDT",
+            ct_val=Decimal("0.1"),
+            ct_mult=Decimal("1"),
+            lot_sz=Decimal("0.01"),
+            min_sz=Decimal("0.01"),
+            tick_sz=Decimal("0.01"),
+            max_lever=Decimal("100"),
+        )
+
+        changed1 = await adapter.ensure_leverage("ETHUSDT", Decimal("2"), "isolated", "short")
+        changed2 = await adapter.ensure_leverage("ETHUSDT", Decimal("2"), "isolated", "short")
+        changed3 = await adapter.ensure_leverage("ETHUSDT", Decimal("5"), "isolated", "short")
+        assert changed1 is True
+        assert changed2 is False
+        assert changed3 is True
+        assert api.calls == 2
+
+    asyncio.run(_run())
+
+
+def test_execute_swap_order_resizes_after_leverage_change_shrinks_available_balance():
+    """降杠杆导致账户内旧挂单占用保证金暴涨、可用余额骤降时，自动刷新并缩量或明确拦截。"""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    import pytest
+
+    from app.v1.services.live_trading_executor import LiveAccountSnapshot, LiveTradingExecutor
+    from app.v1.services.okx_swap_adapter import SwapOrderExecutionResult
+
+    class FakeAdapter:
+        def __init__(self, fresh_avail: Decimal):
+            self.fresh_avail = fresh_avail
+            self.placed = []
+            self.balance_refreshes = 0
+
+        async def ensure_leverage(self, **kwargs):
+            return True
+
+        async def get_account_balance_summary(self):
+            self.balance_refreshes += 1
+            return Decimal("100.86"), self.fresh_avail, []
+
+        async def place_swap_order(self, **kwargs):
+            self.placed.append(kwargs)
+            return SwapOrderExecutionResult(
+                status="submitted",
+                symbol="ETHUSDT",
+                inst_id="ETH-USDT-SWAP",
+                order_id="ord-new-1",
+                cl_ord_id="",
+                contracts=Decimal("0.41"),
+                base_quantity=kwargs["base_quantity"],
+            )
+
+    async def _run():
+        fake_agent = SimpleNamespace(
+            id="ag-lev-recheck",
+            strategy_config={
+                "symbols": ["ETHUSDT"],
+                "leverage": 2,
+                "maxLeverage": 5,
+                "marginMode": "isolated",
+                "minOrderAmount": 10.0,
+            },
+        )
+        fake_acc = SimpleNamespace(id="acc-lev", exchange="okx", is_sandbox=False)
+
+        # 场景 1：余额从 78.75 降到 34.66，可缩量至 34.66 * 0.95 * 2 / 1593.5 ≈ 0.04132 ETH
+        adapter = FakeAdapter(fresh_avail=Decimal("34.66"))
+        executor = LiveTradingExecutor(fake_agent, fake_acc, adapter=adapter)
+        snap = LiveAccountSnapshot(
+            timestamp=datetime.now(timezone.utc),
+            prices={"ETHUSDT": Decimal("1593.5")},
+            equity=Decimal("100.86"),
+            available_balance=Decimal("78.75"),
+            positions=[],
+            pending_orders=[{"order_id": "old-v8-ord", "symbol": "ETHUSDT"}],
+        )
+        res = await executor._execute_swap_order(
+            action="open_short",
+            symbol="ETHUSDT",
+            quantity=Decimal("0.093897"),
+            current_price=Decimal("1593.5"),
+            order_type="post_only",
+            limit_price=Decimal("1593.5"),
+            leverage=Decimal("2"),
+            strict_quantity=True,
+            client_intent_id=None,
+            account_snapshot=snap,
+        )
+        assert res.order_id == "ord-new-1"
+        assert adapter.balance_refreshes == 1
+        assert snap.available_balance == Decimal("34.66")
+        placed_qty = adapter.placed[0]["base_quantity"]
+        expected_qty = (Decimal("34.66") * Decimal("0.95") * Decimal("2")) / Decimal("1593.5")
+        assert abs(placed_qty - expected_qty) < Decimal("0.000001")
+
+        # 场景 2：余额骤降到 2 USDT（名义额 3.8U < 最小下单额 10U），必须明确抛出 ValueError
+        adapter_low = FakeAdapter(fresh_avail=Decimal("2"))
+        executor_low = LiveTradingExecutor(fake_agent, fake_acc, adapter=adapter_low)
+        snap_low = LiveAccountSnapshot(
+            timestamp=datetime.now(timezone.utc),
+            prices={"ETHUSDT": Decimal("1593.5")},
+            equity=Decimal("100.86"),
+            available_balance=Decimal("78.75"),
+            positions=[],
+            pending_orders=[{"order_id": "old-v8-ord", "symbol": "ETHUSDT"}],
+        )
+        with pytest.raises(ValueError, match="调整杠杆至 2x 后可用余额由 78.75 降至 2 USDT"):
+            await executor_low._execute_swap_order(
+                action="open_short",
+                symbol="ETHUSDT",
+                quantity=Decimal("0.093897"),
+                current_price=Decimal("1593.5"),
+                order_type="post_only",
+                limit_price=Decimal("1593.5"),
+                leverage=Decimal("2"),
+                strict_quantity=True,
+                client_intent_id=None,
+                account_snapshot=snap_low,
+            )
+        assert adapter_low.placed == []
+
+    asyncio.run(_run())
+
+
+def test_stop_agent_cancels_only_own_entry_pending_orders(monkeypatch):
+    """停止 Agent（不平仓）时仅撤销本 Agent 托管的普通入场挂单，保留 reduce_only、他人/手动单与 algo 保护单。"""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.v1.services.live_trading_executor import LiveTradingExecutor
+    from app.v1.services.okx_swap_adapter import NormalizedSwapOrder
+    from app.v1.services.trading_agent_service import TradingAgentService
+    from models.inner_models.base import Base
+    from models.inner_models.exchange_account_model import ExchangeAccountModel, ExchangeCode
+    from models.inner_models.trader_playbook_model import TraderPlaybookModel
+    from models.inner_models.trader_state_model import (
+        TraderExecutionEventModel,
+        TraderLiveRuntimeModel,
+    )
+    from models.inner_models.trading_agent_model import (
+        AgentOperationModel,
+        StrategyType,
+        TradingAgentModel,
+        TradingAgentStatus,
+    )
+
+    def _mk_order(oid: str, *, reduce_only: bool = False, cl_ord_id: str = "") -> NormalizedSwapOrder:
+        return NormalizedSwapOrder(
+            order_id=oid,
+            client_intent_id=None,
+            cl_ord_id=cl_ord_id,
+            symbol="ETHUSDT",
+            inst_id="ETH-USDT-SWAP",
+            side="sell",
+            position_side="short",
+            order_type="post_only",
+            limit_price=Decimal("1593.5"),
+            contracts=Decimal("0.41"),
+            filled_contracts=Decimal("0"),
+            remaining_quantity=Decimal("0.041"),
+            filled_quantity=Decimal("0"),
+            created_at=None,
+            status="live",
+            reduce_only=reduce_only,
+        )
+
+    async def _run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        tables = [
+            TradingAgentModel.__table__,
+            AgentOperationModel.__table__,
+            ExchangeAccountModel.__table__,
+            TraderLiveRuntimeModel.__table__,
+            TraderExecutionEventModel.__table__,
+            TraderPlaybookModel.__table__,
+        ]
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync_conn: Base.metadata.create_all(sync_conn, tables=tables))
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        try:
+            async with session_factory() as session:
+                acc = ExchangeAccountModel(
+                    id="ex-stop-own",
+                    user_id="user-1",
+                    exchange=ExchangeCode.OKX,
+                    api_key="k",
+                    api_secret="s",
+                    passphrase="p",
+                    read_only=False,
+                    enabled=True,
+                )
+                agent = TradingAgentModel(
+                    id="agent-stop-own",
+                    user_id="user-1",
+                    name="StopOwn",
+                    exchange_account_id="ex-stop-own",
+                    strategy_type=StrategyType.MOMENTUM,
+                    status=TradingAgentStatus.RUNNING,
+                    strategy_config={"symbols": ["ETHUSDT"], "leverage": 2},
+                )
+                now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+                runtime = TraderLiveRuntimeModel(
+                    agent_id=agent.id,
+                    orders_meta_json={"ord-meta": {"symbol": "ETHUSDT", "cl_ord_id": "cl-meta"}},
+                    positions_meta_json={},
+                    unknown_intents_json={},
+                    created_at=now_naive,
+                    updated_at=now_naive,
+                )
+                playbook = TraderPlaybookModel(
+                    playbook_id="pb-stop-own",
+                    agent_id=agent.id,
+                    session_id=f"live:{agent.id}",
+                    version=1,
+                    trigger_reason="test",
+                    revision_summary="test",
+                    capital_posture="normal_accumulation",
+                    playbook_json={
+                        "action_plans": [
+                            {
+                                "plan_id": "pl-1",
+                                "symbol": "ETHUSDT",
+                                "status": "order_resting",
+                                "resting_order_id": "ord-pb",
+                                "resting_order_price": 1593.5,
+                                "resting_order_quantity": 0.041,
+                                "resting_order_placed_at": "2026-12-30T03:00:00Z",
+                                "status_reason": "resting",
+                            }
+                        ]
+                    },
+                    as_of=now_naive,
+                    created_at=now_naive,
+                    updated_at=now_naive,
+                )
+                session.add_all([acc, agent, runtime, playbook])
+                await session.commit()
+
+                cancelled = []
+                algo_cancelled = []
+
+                class StubAdapter:
+                    async def get_pending_orders(self, symbols=None):
+                        return [
+                            _mk_order("ord-meta", cl_ord_id="cl-meta"),
+                            _mk_order("ord-pb"),
+                            _mk_order("ord-reduce", reduce_only=True),
+                            _mk_order("ord-manual"),
+                        ]
+
+                    async def cancel_order(self, symbol, ord_id):
+                        cancelled.append((symbol, ord_id))
+                        return {"ordId": ord_id, "sCode": "0"}
+
+                    async def cancel_all_algo_orders(self, symbol, position_side=None):
+                        algo_cancelled.append(symbol)
+                        return []
+
+                import app.v1.services.live_trading_executor as lte
+
+                async def fake_create(sess, ag, **kwargs):
+                    return LiveTradingExecutor(ag, acc, adapter=StubAdapter())
+
+                monkeypatch.setattr(lte, "create_live_executor", fake_create)
+
+                service = TradingAgentService()
+                ok, msg = await service.stop(
+                    session=session,
+                    agent_id=agent.id,
+                    user_id="user-1",
+                    close_positions=False,
+                )
+                await session.commit()
+
+                assert ok is True
+                assert "已自动撤销 2 笔在途入场挂单" in msg
+                assert {oid for _, oid in cancelled} == {"ord-meta", "ord-pb"}
+                assert algo_cancelled == []
+
+                updated_agent = (
+                    await session.execute(select(TradingAgentModel).where(TradingAgentModel.id == agent.id))
+                ).scalar_one()
+                assert updated_agent.status == TradingAgentStatus.STOPPED
+
+                updated_rt = (
+                    await session.execute(select(TraderLiveRuntimeModel).where(TraderLiveRuntimeModel.agent_id == agent.id))
+                ).scalar_one()
+                assert updated_rt.orders_meta_json == {}
+
+                updated_pb = (
+                    await session.execute(select(TraderPlaybookModel).where(TraderPlaybookModel.playbook_id == "pb-stop-own"))
+                ).scalar_one()
+                plan = updated_pb.playbook_json["action_plans"][0]
+                assert plan["status"] == "watching"
+                assert plan["resting_order_id"] is None
+                assert plan["resting_order_price"] is None
+                assert plan["resting_order_quantity"] is None
+                assert plan["resting_order_placed_at"] is None
+                assert "自动撤销" in plan["status_reason"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_stop_agent_cancel_failure_still_stops_agent_and_respects_flag(monkeypatch):
+    """cancel_pending_orders=False 不触发撤单；撤单抛异常时仍置 Agent 为 STOPPED。"""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.v1.services.trading_agent_service import TradingAgentService
+    from models.inner_models.base import Base
+    from models.inner_models.exchange_account_model import ExchangeAccountModel, ExchangeCode
+    from models.inner_models.trading_agent_model import (
+        AgentOperationModel,
+        StrategyType,
+        TradingAgentModel,
+        TradingAgentStatus,
+    )
+
+    async def _run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        tables = [
+            TradingAgentModel.__table__,
+            AgentOperationModel.__table__,
+            ExchangeAccountModel.__table__,
+        ]
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync_conn: Base.metadata.create_all(sync_conn, tables=tables))
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        try:
+            async with session_factory() as session:
+                session.add_all([
+                    ExchangeAccountModel(
+                        id="ex-flag",
+                        user_id="user-1",
+                        exchange=ExchangeCode.OKX,
+                        api_key="k",
+                        api_secret="s",
+                        passphrase="p",
+                        read_only=False,
+                        enabled=True,
+                    ),
+                    TradingAgentModel(
+                        id="ag-no-cancel",
+                        user_id="user-1",
+                        name="NoCancel",
+                        exchange_account_id="ex-flag",
+                        strategy_type=StrategyType.MOMENTUM,
+                        status=TradingAgentStatus.RUNNING,
+                        strategy_config={"symbols": ["ETHUSDT"]},
+                    ),
+                    TradingAgentModel(
+                        id="ag-fail-cancel",
+                        user_id="user-1",
+                        name="FailCancel",
+                        exchange_account_id="ex-flag",
+                        strategy_type=StrategyType.MOMENTUM,
+                        status=TradingAgentStatus.RUNNING,
+                        strategy_config={"symbols": ["ETHUSDT"]},
+                    ),
+                ])
+                await session.commit()
+
+                called = {"count": 0}
+
+                class FailingExecutor:
+                    async def cancel_agent_entry_pending_orders(self, sess, symbols=None):
+                        called["count"] += 1
+                        raise RuntimeError("exchange network down")
+
+                import app.v1.services.live_trading_executor as lte
+
+                async def fake_create(sess, ag, **kwargs):
+                    return FailingExecutor()
+
+                monkeypatch.setattr(lte, "create_live_executor", fake_create)
+
+                service = TradingAgentService()
+                ok1, msg1 = await service.stop(
+                    session=session,
+                    agent_id="ag-no-cancel",
+                    user_id="user-1",
+                    close_positions=False,
+                    cancel_pending_orders=False,
+                )
+                assert ok1 is True
+                assert called["count"] == 0
+                assert "自动撤销" not in msg1
+
+                ok2, msg2 = await service.stop(
+                    session=session,
+                    agent_id="ag-fail-cancel",
+                    user_id="user-1",
+                    close_positions=False,
+                    cancel_pending_orders=True,
+                )
+                await session.commit()
+                assert ok2 is True
+                assert called["count"] == 1
+                assert "在途挂单撤销存在异常" in msg2
+
+                ag2 = (
+                    await session.execute(select(TradingAgentModel).where(TradingAgentModel.id == "ag-fail-cancel"))
+                ).scalar_one()
+                assert ag2.status == TradingAgentStatus.STOPPED
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())
+
+
+def test_backtest_list_returns_real_progress_scalars():
+    """回测列表查询应通过轻量标量返回真实 progress、步进与模拟时间，并补齐 sharpeRatio。"""
+    from datetime import datetime
+    from decimal import Decimal
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.v1.crud.backtest_crud import get_backtests
+    from app.v1.services.backtest_service import BacktestService
+    from models.inner_models.backtest_model import BacktestStatus, BacktestTaskModel, KlineInterval
+    from models.inner_models.base import Base
+
+    async def _run():
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(sync_conn, tables=[BacktestTaskModel.__table__])
+            )
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        try:
+            async with session_factory() as session:
+                session.add(
+                    BacktestTaskModel(
+                        id="bt-prog-1",
+                        user_id="user-1",
+                        name="ProgressCheck",
+                        status=BacktestStatus.RUNNING,
+                        progress=44,
+                        progress_snapshot={
+                            "currentStep": 290,
+                            "totalSteps": 649,
+                            "currentTime": "2026-12-13T01:00:00",
+                        },
+                        agent_id="ag-1",
+                        agent_name="V9 测试",
+                        strategy_type="momentum",
+                        strategy_config={},
+                        exchange="okx",
+                        symbols=["ETHUSDT"],
+                        interval=KlineInterval.H1,
+                        start_time=datetime(2026, 12, 1),
+                        end_time=datetime(2026, 12, 28),
+                        initial_capital=Decimal("10000"),
+                        result_statistics={
+                            "totalReturn": 12.5,
+                            "maxDrawdown": 4.2,
+                            "winRate": 60.0,
+                            "sharpeRatio": 1.85,
+                        },
+                    )
+                )
+                await session.commit()
+
+                rows = await get_backtests(session=session, user_id="user-1")
+                assert len(rows) == 1
+                item = BacktestService().model_to_list_item(rows[0])
+                assert item["progress"] == 44
+                assert item["currentStep"] == 290
+                assert item["totalSteps"] == 649
+                assert item["currentTime"] == "2026-12-13T01:00:00"
+                assert item["totalReturn"] == 12.5
+                assert item["maxDrawdown"] == 4.2
+                assert item["winRate"] == 60.0
+                assert item["sharpeRatio"] == 1.85
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_run())

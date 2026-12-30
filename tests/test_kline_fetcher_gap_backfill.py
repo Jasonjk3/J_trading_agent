@@ -278,3 +278,98 @@ def test_backfilled_klines_pass_validate_real_kline_coverage(monkeypatch):
         )
 
     asyncio.run(_run())
+
+
+def test_unclosed_okx_candle_confirm_zero_is_skipped(monkeypatch):
+    async def _run():
+        t_closed = datetime(2026, 12, 4, 11, 0, 0)
+        t_unclosed = datetime(2026, 12, 4, 12, 0, 0)
+        raw_rows = [
+            [str(int(t_unclosed.timestamp() * 1000)), "1590", "1591", "1589", "1590.5", "0.9", "1430", "1430", "0"],
+            [str(int(t_closed.timestamp() * 1000)), "1590", "1598", "1585", "1589.45", "4373.8", "6950000", "6950000", "1"],
+        ]
+        fake_market = _FakeMarketService(candles_by_call=lambda inst_id, bar, after, limit: raw_rows)
+        saved = []
+
+        async def fake_get_ts(session, exchange, symbol, interval, start_time, end_time):
+            return []
+
+        async def fake_batch_create(session, klines):
+            saved.extend(klines)
+            return len(klines)
+
+        monkeypatch.setattr(kf_module, "get_kline_timestamps", fake_get_ts)
+        monkeypatch.setattr(kf_module, "batch_create_klines", fake_batch_create)
+
+        fetcher = KlineFetcher("okx")
+        fetcher._market_service = fake_market
+        session = _FakeSession()
+
+        count = await fetcher.fetch_and_store_klines(
+            session=session,
+            symbol="ETHUSDT",
+            interval="1h",
+            start_time=t_closed,
+            end_time=t_unclosed,
+            strict_continuous=True,
+        )
+        assert count == 1
+        assert [r["timestamp"] for r in saved] == [t_closed]
+        assert saved[0]["volume"] == Decimal("4373.8")
+
+    asyncio.run(_run())
+
+
+def test_swap_kline_uses_base_volume_and_quote_turnover(monkeypatch):
+    async def _run():
+        t_bar = datetime(2026, 12, 30, 14, 0, 0)
+        # OKX SWAP 9列: [ts, o, h, l, c, vol(张), volCcy(币), volCcyQuote(USDT额), confirm]
+        raw_swap_rows = [
+            [
+                str(int(t_bar.timestamp() * 1000)),
+                "3571.9", "3578", "3570.3", "3572.9",
+                "3636201", "3636.201", "12998480.2939", "1",
+            ],
+        ]
+        fake_market = _FakeMarketService(candles_by_call=lambda inst_id, bar, after, limit: raw_swap_rows)
+        saved = []
+
+        async def fake_get_ts(session, exchange, symbol, interval, start_time, end_time):
+            return []
+
+        async def fake_batch_create(session, klines):
+            saved.extend(klines)
+            return len(klines)
+
+        monkeypatch.setattr(kf_module, "get_kline_timestamps", fake_get_ts)
+        monkeypatch.setattr(kf_module, "batch_create_klines", fake_batch_create)
+
+        fetcher = KlineFetcher("okx")
+        fetcher._market_service = fake_market
+        session = _FakeSession()
+
+        count = await fetcher.fetch_and_store_klines(
+            session=session,
+            symbol="XAUUSDT",
+            interval="1h",
+            start_time=t_bar,
+            end_time=t_bar,
+            strict_continuous=True,
+        )
+        assert count == 1
+        assert fake_market.candles_calls[0]["inst_id"] == "XAU-USDT-SWAP"
+        assert saved[0]["symbol"] == "XAU-USDT-SWAP"
+        assert saved[0]["volume"] == Decimal("3636.201")
+        assert saved[0]["quote_volume"] == Decimal("12998480.2939")
+
+        # 现货 7列/9列向后兼容
+        v7, qv7 = KlineFetcher._parse_okx_kline_volumes(
+            "ETH-USDT", ["0", "1600", "1610", "1590", "1605", "100", "160500"]
+        )
+        assert v7 == Decimal("100") and qv7 == Decimal("160500")
+        v9, qv9 = KlineFetcher._parse_okx_kline_volumes(
+            "ETH-USDT", ["0", "1600", "1610", "1590", "1605", "100", "160500", "160501.25", "1"]
+        )
+        assert v9 == Decimal("100") and qv9 == Decimal("160501.25")
+
+    asyncio.run(_run())

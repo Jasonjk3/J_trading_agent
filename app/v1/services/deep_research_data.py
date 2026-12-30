@@ -23,7 +23,12 @@ from loguru import logger
 from sqlalchemy import and_, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lib.okx.stock_perps import extract_stock_perp_base, stock_perp_inst_id
+from lib.okx.stock_perps import (
+    commodity_perp_inst_id,
+    extract_commodity_perp_base,
+    extract_stock_perp_base,
+    stock_perp_inst_id,
+)
 from models.inner_models.backtest_model import HistoricalKlineModel
 from models.inner_models.news_intelligence_model import (
     NewsIntelligenceAgentModel,
@@ -54,6 +59,8 @@ ASSET_ALIASES: Dict[str, Tuple[str, ...]] = {
     "SUI": ("sui",),
     "OP": ("optimism", "op"),
     "ARB": ("arbitrum", "arb"),
+    "XAU": ("xau", "gold", "黄金", "现货黄金", "金价", "comex"),
+    "XAG": ("xag", "silver", "白银"),
 }
 
 MACRO_KEYWORDS: Tuple[str, ...] = (
@@ -111,6 +118,9 @@ def normalize_research_symbol(raw: str) -> Tuple[str, Literal["SWAP", "SPOT"], s
     stock_base = extract_stock_perp_base(cleaned)
     if stock_base:
         return stock_perp_inst_id(stock_base), "SWAP", stock_base
+    commodity_base = extract_commodity_perp_base(cleaned)
+    if commodity_base:
+        return commodity_perp_inst_id(commodity_base), "SWAP", commodity_base
 
     if cleaned.endswith("-SWAP"):
         core = cleaned[:-5]

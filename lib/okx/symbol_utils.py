@@ -2,7 +2,12 @@
 """
 OKX 交易对 / instId 规范化（与 app MarketService「大盘走势」一致）
 """
-from lib.okx.stock_perps import extract_stock_perp_base, stock_perp_inst_id
+from lib.okx.stock_perps import (
+    commodity_perp_inst_id,
+    extract_commodity_perp_base,
+    extract_stock_perp_base,
+    stock_perp_inst_id,
+)
 
 
 def normalize_okx_symbol(symbol: str) -> str:
@@ -22,6 +27,9 @@ def normalize_okx_symbol(symbol: str) -> str:
     stock_base = extract_stock_perp_base(s)
     if stock_base:
         return stock_perp_inst_id(stock_base)
+    commodity_base = extract_commodity_perp_base(s)
+    if commodity_base:
+        return commodity_perp_inst_id(commodity_base)
     if "-" in s:
         return s
     s = s.upper()
